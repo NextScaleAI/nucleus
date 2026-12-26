@@ -1,0 +1,73 @@
+namespace nucleus
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+    } {
+        let args = std.os.args()
+
+        if !args.is_empty() && (args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help") {
+            print_help()
+            return 0u8
+        }
+
+        if !args.is_empty() && (args[0u64] == "--version" || args[0u64] == "-V" || args[0u64] == "version") {
+            write_stdout("nucleus 0.1.0 (Blood 0.0.23, compile-time air-gapped: no .Net, no .Process)\n")
+            return 0u8
+        }
+
+        if !args.is_empty() && args[0u64] == "mcp-config" {
+            let bin = flag_value(args, "--bin") ?? "nucleus"
+            print_mcp_config(bin)
+            return 0u8
+        }
+
+        let verb = if args.is_empty() { "cockpit" } else { args[0u64].clone() }
+        let is_demo = verb == "demo" || has_flag(args, "--demo")
+        let reset_demo = has_flag(args, "--reset")
+        let custom_db = flag_value(args, "--db")
+        let (db_path, sandbox_dir) = resolve_paths(is_demo, custom_db)
+
+        if is_demo && reset_demo {
+            std.sys.Fs.remove_tree(sandbox_dir) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("nucleus: warning resetting demo folder")
+            }
+        }
+        ensure_db_parent(db_path)
+
+        let rc: Option<u8> = try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                nucleus_core.init_schema()?
+                if is_demo {
+                    nucleus_core.seed_demo_state(sandbox_dir)?
+                }
+
+                if verb == "cockpit" || verb == "demo" {
+                    run_cockpit_live(is_demo)
+                } else if verb == "serve" {
+                    run_mcp_server()
+                } else {
+                    let rest = Vec.new<str>()
+                    for i in 1u64..args.len() {
+                        if args[i] != "--demo" && args[i] != "--reset" {
+                            rest.push(args[i].clone())
+                        }
+                    }
+                    run_cli_verb(verb, rest, is_demo)
+                }
+            }
+        }
+
+        match rc {
+            .Some(code) => code,
+            .None => {
+                std.sys.Stdio.eprintln("nucleus: failed to open or initialize local SQLite vault at ${db_path}")
+                1u8
+            }
+        }
+    }
+}

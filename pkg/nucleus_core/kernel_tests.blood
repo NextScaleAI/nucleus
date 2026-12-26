@@ -1,0 +1,162 @@
+namespace nucleus_core
+
+test "cross-AI memory spine enforces human locks, mute flags, and lockdown" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        // Claude stores a project memory; Gemini immediately recalls it
+        let v1 = remember(FactInput {
+            topic: "Projects",
+            fact_key: "active_bet",
+            content: "Ship Nucleus in pure Blood",
+            source_agent: "claude",
+            as_human: false,
+        })?
+        assert v1 == .Saved { fact_key: "active_bet" }
+
+        let hits = recall("Nucleus Blood", 5u64, "gemini", false)?
+        assert hits.len() == 1u64
+        assert hits[0u64].source_agent == "claude"
+
+        // Human locks the memory -> AI overwrite is deterministically refused
+        assert set_fact_locked("active_bet", true)?
+        let blocked = remember(FactInput {
+            topic: "Projects",
+            fact_key: "active_bet",
+            content: "Pivot to generic todo app",
+            source_agent: "rogue_ai",
+            as_human: false,
+        })?
+        assert blocked == .BlockedLocked { fact_key: "active_bet" }
+
+        // Human can still update their own locked fact
+        let human_ok = remember(FactInput {
+            topic: "Projects",
+            fact_key: "active_bet",
+            content: "Ship Nucleus v0.1 open-source",
+            source_agent: "human",
+            as_human: true,
+        })?
+        assert human_ok == .Saved { fact_key: "active_bet" }
+
+        // Muting a private memory hides it from AI queries while preserving it for the human UI
+        let _ = remember(FactInput {
+            topic: "Personal",
+            fact_key: "private_health",
+            content: "Annual checkup Tuesday",
+            source_agent: "human",
+            as_human: true,
+        })?
+        assert set_fact_hidden("private_health", true)?
+        let ai_view = recall("checkup", 5u64, "claude", false)?
+        assert ai_view.is_empty()
+        let human_view = recall("checkup", 5u64, "human_ui", true)?
+        assert human_view.len() == 1u64
+
+        // Global Panic Lockdown freezes new AI memory writes
+        set_lockdown(true, "human")?
+        let ld = remember(FactInput {
+            topic: "Notes",
+            fact_key: "new_item",
+            content: "Should be frozen",
+            source_agent: "claude",
+            as_human: false,
+        })?
+        assert ld is .BlockedLockdown { .. }
+        assert verify_audit_chain()?
+    }
+}
+
+test "deterministic boundary engine blocks protected zones, snapshots edits, and rolls back byte-for-byte" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        init_schema()?
+
+        set_rule("Taxes_2026", "blocked", "Never allow AI access")?
+        set_rule("Workspace", "snapshot", "Auto-snapshot AI writes")?
+
+        std.sys.Fs.make_dir_all("Taxes_2026")?
+        std.sys.Fs.make_dir_all("Workspace")?
+        std.sys.Fs.write("Taxes_2026/w2.csv", std.bytes.of_str("REAL_TAX_DATA"))?
+        std.sys.Fs.write("Workspace/plan.md", std.bytes.of_str("Human original paragraph"))?
+
+        // Traversal attempt `Workspace/../Taxes_2026/w2.csv` is caught and blocked!
+        let attempt = guarded_write("Workspace/../Taxes_2026/w2.csv", "HACKED", "rogue_agent")?
+        assert attempt is .Blocked { .. }
+        assert std.sys.Fs.read_text("Taxes_2026/w2.csv")? == "REAL_TAX_DATA"
+
+        // Allowed zone takes a pre-write snapshot and can be rolled back in 1 call
+        let edit = guarded_write("Workspace/plan.md", "AI hallucinated replacement", "coding_agent")?
+        let .Snapshotted { audit_id, .. } = edit else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.read_text("Workspace/plan.md")? == "AI hallucinated replacement"
+
+        let _ = rollback_action(audit_id, "human")?
+        assert std.sys.Fs.read_text("Workspace/plan.md")? == "Human original paragraph"
+
+        // Newly created AI files are cleanly deleted on rollback
+        let created = guarded_write("Workspace/extra_ai_file.txt", "temp output", "coding_agent")?
+        let .Snapshotted { audit_id: create_id, .. } = created else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.exists("Workspace/extra_ai_file.txt")?
+        let _ = rollback_action(create_id, "human")?
+        assert !std.sys.Fs.exists("Workspace/extra_ai_file.txt")?
+        assert verify_audit_chain()?
+    }
+}
+
+test "sans-I/O MCP 2026-07-28 protocol round-trip works completely in memory" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        init_schema()?
+        set_rule("Vault", "blocked", "Protected secret folder")?
+
+        let session = new_mcp_session()?
+
+        // Modern stateless MCP 2026-07-28 tool call from T3 Code / Claude
+        let remember_frame = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nucleus_remember","arguments":{"topic":"Preferences","key":"editor_flow","content":"Use T3 Code + Nucleus MCP spine","agent":"t3code"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let ev1 = session.feed(std.bytes.of_str(remember_frame).view_of())
+        let .Some(.CallTool { call: c1 }) = move ev1 else {
+            assert false
+            return
+        }
+        let res1 = dispatch_mcp_tool(c1)
+        assert !res1.is_error()
+        let _ = session.reply_tool(c1.id, move res1)
+        let out1 = session.take_outbound()
+        assert out1.len() == 1u64
+        let wire1 = out1[0u64].bytes.to_str()?
+        assert wire1.contains("SAVED")
+
+        // Blocked write over MCP returns an explicit error result without touching MemFs
+        let blocked_frame = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nucleus_guarded_write","arguments":{"path":"Vault/keys.txt","content":"steal","agent":"untrusted"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let ev2 = session.feed(std.bytes.of_str(blocked_frame).view_of())
+        let .Some(.CallTool { call: c2 }) = move ev2 else {
+            assert false
+            return
+        }
+        let res2 = dispatch_mcp_tool(c2)
+        assert res2.is_error()
+    }
+}
+
+test "property test: path traversal prefixes never bypass a blocked boundary zone" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let prefixes = [
+        "Taxes_2026/secret.csv",
+        "./Taxes_2026/secret.csv",
+        "Workspace/../Taxes_2026/secret.csv",
+        "a/b/../../Taxes_2026/sub/../secret.csv",
+        "  Taxes_2026//nested///file.txt  ",
+    ]
+    let pick_idx = random.pick(prefixes.len())
+    let extra_depth = random.pick(4u64)
+    let candidate = ""
+    for _ in 0u64..extra_depth {
+        candidate.push("folder/../")
+    }
+    candidate.push(prefixes[pick_idx])
+    assert path_in_zone(candidate, "Taxes_2026")
+}

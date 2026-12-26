@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  blood-verify:
+    name: Blood Check, Lint, Test & Build (macOS Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood v0.0.23
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          ver=0.0.23
+          archive="blood-${ver}-macos-arm64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "$tmp" && grep "  ${archive}$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          mkdir "$tmp/install"
+          tar -xzf "${tmp}/${archive}" -C "$tmp/install"
+          mv "$tmp/install" "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version & lock packages
+        run: |
+          blood --version
+          blood pkg fetch
+
+      - name: Compile-time capability check & lint
+        run: |
+          blood check --all-errors
+          blood lint
+
+      - name: Run in-memory capability, MCP, property & TUI tests
+        run: |
+          blood test
+
+      - name: Build native binary & run end-to-end MCP stdio smoke test
+        run: |
+          blood build nucleus.main -o ./nucleus
+          ./nucleus --version
+          ./nucleus status --demo
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nucleus_briefing","arguments":{"agent":"ci_agent"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' | ./nucleus serve --db /tmp/nucleus-ci.db | grep -q "NUCLEUS HUMAN BRIEFING"

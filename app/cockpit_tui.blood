@@ -1,0 +1,719 @@
+namespace nucleus
+
+/// Messages routed from clickable Cockpit widgets and keyboard actions.
+@derive(Copy, Eq, Show)
+pub enum CockpitMsg {
+    SetTab { tab: u64 }
+    SelectRow { idx: u64 }
+    ToggleLock
+    ToggleHide
+    RollbackSelected
+    ToggleLockdown
+    Refresh
+}
+
+/// Complete live state for the Nucleus Human Sovereign Cockpit.
+pub struct CockpitState {
+    pub active_tab: u64,
+    pub selected_fact: u64,
+    pub selected_audit: u64,
+    pub selected_rule: u64,
+    pub searching: bool,
+    pub search_input: tui.TextInputState,
+    pub stats: nucleus_core.Stats,
+    pub facts: Vec<nucleus_core.Fact>,
+    pub audits: Vec<nucleus_core.AuditEntry>,
+    pub rules: Vec<nucleus_core.Rule>,
+    pub active_snapshot: Option<nucleus_core.Snapshot>,
+    pub toast_text: str,
+    pub toast_kind: tui.kit.ToastKind,
+    pub is_demo: bool,
+}
+
+/// Loads fresh state from the active SQLite database into a new `CockpitState`.
+pub fn load_cockpit_state(is_demo: bool) -> CockpitState needs { sql.Db, std.sys.Clock } fails { nucleus_core.Error } {
+    let s = CockpitState {
+        active_tab: 0u64,
+        selected_fact: 0u64,
+        selected_audit: 0u64,
+        selected_rule: 0u64,
+        searching: false,
+        search_input: tui.TextInputState.single_line(),
+        stats: nucleus_core.Stats {
+            total_facts: 0i64,
+            locked_facts: 0i64,
+            total_rules: 0i64,
+            snapshots_count: 0i64,
+            blocked_count: 0i64,
+            lockdown: false,
+            chain_valid: true,
+        },
+        facts: [],
+        audits: [],
+        rules: [],
+        active_snapshot: .None,
+        toast_text: if is_demo {
+            "Demo Ready: Use Up/Down to inspect, 'l' to Lock a memory, '2' + 'u' to Undo AI edit, 'x' for Panic Lockdown"
+        } else {
+            "Shield Active: Compile-time guaranteed zero .Net (internet) and zero .Process (shell) access"
+        },
+        toast_kind: .Info,
+        is_demo,
+    }
+    reload_cockpit_data(mut s)?
+    s
+}
+
+/// Reloads facts, audit log, rules, stats, and selected snapshot diff from SQLite.
+pub fn reload_cockpit_data(mut s: CockpitState) needs { sql.Db, std.sys.Clock } fails { nucleus_core.Error } {
+    s.stats = nucleus_core.kernel_stats()?
+    let query = s.search_input.text()
+    s.facts = nucleus_core.recall(query, 50u64, "human_ui", true)?
+    if !s.facts.is_empty() && s.selected_fact >= s.facts.len() {
+        s.selected_fact = s.facts.len() - 1u64
+    } else if s.facts.is_empty() {
+        s.selected_fact = 0u64
+    }
+
+    s.audits = nucleus_core.list_audit(40u64)?
+    if !s.audits.is_empty() && s.selected_audit >= s.audits.len() {
+        s.selected_audit = s.audits.len() - 1u64
+    } else if s.audits.is_empty() {
+        s.selected_audit = 0u64
+    }
+
+    s.rules = nucleus_core.list_rules()?
+    if !s.rules.is_empty() && s.selected_rule >= s.rules.len() {
+        s.selected_rule = s.rules.len() - 1u64
+    } else if s.rules.is_empty() {
+        s.selected_rule = 0u64
+    }
+
+    sync_selected_snapshot(mut s)?
+}
+
+priv fn sync_selected_snapshot(mut s: CockpitState) needs { sql.Db } fails { nucleus_core.Error } {
+    if !s.audits.is_empty() && s.selected_audit < s.audits.len() {
+        let aid = s.audits[s.selected_audit].id
+        s.active_snapshot = nucleus_core.get_snapshot(aid)?
+    } else {
+        s.active_snapshot = .None
+    }
+}
+
+priv fn refresh_or_toast(mut s: CockpitState) needs { sql.Db, std.sys.Clock } {
+    if (try reload_cockpit_data(mut s)) is .Err(err) {
+        s.toast_kind = .Danger
+        s.toast_text = nucleus_core.format_error(err)
+    }
+}
+
+priv fn sync_or_toast(mut s: CockpitState) needs { sql.Db } {
+    if (try sync_selected_snapshot(mut s)) is .Err(err) {
+        s.toast_kind = .Danger
+        s.toast_text = nucleus_core.format_error(err)
+    }
+}
+
+/// Applies a Cockpit widget message against the active Nucleus database & filesystem capabilities.
+pub fn apply_cockpit_msg(
+    mut s: CockpitState,
+    msg: CockpitMsg,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    match msg {
+        .SetTab { tab } => {
+            s.active_tab = tab % 3u64
+            s.searching = false
+        }
+        .SelectRow { idx } => {
+            if s.active_tab == 0u64 && idx < s.facts.len() {
+                s.selected_fact = idx
+            } else if s.active_tab == 1u64 && idx < s.audits.len() {
+                s.selected_audit = idx
+                sync_or_toast(mut s)
+            } else if s.active_tab == 2u64 && idx < s.rules.len() {
+                s.selected_rule = idx
+            }
+        }
+        .ToggleLock => {
+            if s.active_tab == 0u64 && s.selected_fact < s.facts.len() {
+                let key = s.facts[s.selected_fact].fact_key.clone()
+                let next_locked = s.facts[s.selected_fact].locked == 0i64
+                if (try nucleus_core.set_fact_locked(key, next_locked)) is .Ok(true) {
+                    refresh_or_toast(mut s)
+                    if next_locked {
+                        s.toast_kind = .Ok
+                        s.toast_text = "LOCKED '${key}': No AI agent can overwrite or erase this human truth."
+                    } else {
+                        s.toast_kind = .Info
+                        s.toast_text = "UNLOCKED '${key}': Connected AI agents may now update this memory."
+                    }
+                }
+            }
+        }
+        .ToggleHide => {
+            if s.active_tab == 0u64 && s.selected_fact < s.facts.len() {
+                let key = s.facts[s.selected_fact].fact_key.clone()
+                let next_hidden = s.facts[s.selected_fact].hidden == 0i64
+                if (try nucleus_core.set_fact_hidden(key, next_hidden)) is .Ok(true) {
+                    refresh_or_toast(mut s)
+                    if next_hidden {
+                        s.toast_kind = .Warn
+                        s.toast_text = "MUTED '${key}': Hidden from all AI agents (kept safely in your local vault)."
+                    } else {
+                        s.toast_kind = .Ok
+                        s.toast_text = "VISIBLE '${key}': Shared again across connected AI agents."
+                    }
+                }
+            }
+        }
+        .RollbackSelected => {
+            if s.active_tab != 1u64 {
+                s.active_tab = 1u64
+                s.toast_kind = .Info
+                s.toast_text = "Switched to AI Flight Log: select a SNAPSHOTTED action and press 'u' to Undo."
+                return
+            }
+            if s.selected_audit < s.audits.len() {
+                let aid = s.audits[s.selected_audit].id
+                match try nucleus_core.rollback_action(aid, "human") {
+                    .Ok(report) => {
+                        refresh_or_toast(mut s)
+                        s.toast_kind = .Ok
+                        s.toast_text = "1-MS ROLLBACK COMPLETE: ${report}"
+                    }
+                    .Err(err) => {
+                        s.toast_kind = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
+        .ToggleLockdown => {
+            let next = !s.stats.lockdown
+            if (try nucleus_core.set_lockdown(next, "human")) is .Ok(_) {
+                refresh_or_toast(mut s)
+                if next {
+                    s.toast_kind = .Danger
+                    s.toast_text = "GLOBAL PANIC LOCKDOWN ON: Every AI file write and memory mutation is now frozen!"
+                } else {
+                    s.toast_kind = .Ok
+                    s.toast_text = "PANIC LOCKDOWN LIFTED: Normal deterministic boundary zones resumed."
+                }
+            }
+        }
+        .Refresh => {
+            refresh_or_toast(mut s)
+            s.toast_kind = .Info
+            s.toast_text = "Refreshed live Memory Spine, Flight Log, and BLAKE3 audit chain."
+        }
+    }
+}
+
+/// Processes raw keyboard navigation and single-key human sovereignty controls.
+/// Returns `true` when the user requests to quit the Cockpit.
+pub fn handle_cockpit_key(
+    mut s: CockpitState,
+    ev: terminal.Event,
+) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    let .Key { code, mods, kind, .. } = ev else {
+        return false
+    }
+    if kind == terminal.KEY_RELEASE {
+        return false
+    }
+
+    if s.searching {
+        if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+            s.searching = false
+            return false
+        }
+        let _ = s.search_input.handle_key(tui.KeyEvent { code, mods, kind })
+        refresh_or_toast(mut s)
+        return false
+    }
+
+    if tui.matches_chord(tui.chord('q', 0u8), ev) || code == terminal.KEY_ESCAPE {
+        return true
+    }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) {
+        apply_cockpit_msg(mut s, .SetTab { tab: 0u64 })
+        return false
+    }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) {
+        apply_cockpit_msg(mut s, .SetTab { tab: 1u64 })
+        return false
+    }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) {
+        apply_cockpit_msg(mut s, .SetTab { tab: 2u64 })
+        return false
+    }
+    if code == terminal.KEY_TAB {
+        apply_cockpit_msg(mut s, .SetTab { tab: (s.active_tab + 1u64) % 3u64 })
+        return false
+    }
+    if tui.matches_chord(tui.chord('/', 0u8), ev) {
+        s.active_tab = 0u64
+        s.searching = true
+        s.toast_kind = .Info
+        s.toast_text = "Search active: type to fuzzy-filter memories, press Enter or Esc when done."
+        return false
+    }
+    if tui.matches_chord(tui.chord('c', 0u8), ev) {
+        s.search_input.clear()
+        refresh_or_toast(mut s)
+        s.toast_kind = .Info
+        s.toast_text = "Cleared search filter."
+        return false
+    }
+    if code == terminal.KEY_DOWN || tui.matches_chord(tui.chord('j', 0u8), ev) {
+        move_selection(mut s, 1i64)
+        return false
+    }
+    if code == terminal.KEY_UP || tui.matches_chord(tui.chord('k', 0u8), ev) {
+        move_selection(mut s, -1i64)
+        return false
+    }
+    if tui.matches_chord(tui.chord('l', 0u8), ev) {
+        apply_cockpit_msg(mut s, .ToggleLock)
+        return false
+    }
+    if tui.matches_chord(tui.chord('h', 0u8), ev) {
+        apply_cockpit_msg(mut s, .ToggleHide)
+        return false
+    }
+    if tui.matches_chord(tui.chord('u', 0u8), ev) {
+        apply_cockpit_msg(mut s, .RollbackSelected)
+        return false
+    }
+    if tui.matches_chord(tui.chord('x', 0u8), ev) {
+        apply_cockpit_msg(mut s, .ToggleLockdown)
+        return false
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) {
+        apply_cockpit_msg(mut s, .Refresh)
+        return false
+    }
+    false
+}
+
+priv fn move_selection(mut s: CockpitState, delta: i64) needs { sql.Db } {
+    if s.active_tab == 0u64 && !s.facts.is_empty() {
+        let cur = s.selected_fact.to_i64()
+        let next = std.num.clamp(cur + delta, 0i64, (s.facts.len() - 1u64).to_i64())
+        s.selected_fact = next.to_u64()
+    } else if s.active_tab == 1u64 && !s.audits.is_empty() {
+        let cur = s.selected_audit.to_i64()
+        let next = std.num.clamp(cur + delta, 0i64, (s.audits.len() - 1u64).to_i64())
+        s.selected_audit = next.to_u64()
+        sync_or_toast(mut s)
+    } else if s.active_tab == 2u64 && !s.rules.is_empty() {
+        let cur = s.selected_rule.to_i64()
+        let next = std.num.clamp(cur + delta, 0i64, (s.rules.len() - 1u64).to_i64())
+        s.selected_rule = next.to_u64()
+    }
+}
+
+/// Declaratively renders the entire Nucleus Cockpit frame into `tui.View<CockpitMsg>`.
+pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
+    let cyan = tui.Color.rgb(86u8, 212u8, 221u8)
+    let green = tui.Color.rgb(92u8, 224u8, 138u8)
+    let amber = tui.Color.rgb(247u8, 195u8, 72u8)
+    let red = tui.Color.rgb(255u8, 107u8, 107u8)
+    let muted = tui.Color.rgb(145u8, 158u8, 178u8)
+    let row_sel_bg = tui.Color.rgb(34u8, 52u8, 78u8)
+
+    let mode_tag = if s.is_demo { "DEMO SANDBOX" } else { "LIVE VAULT" }
+    let left_header = "NUCLEUS v0.1.0 [${mode_tag}]  |  AIR-GAPPED BLOOD KERNEL (NO .NET / NO .PROCESS)"
+    let chain_badge = if s.stats.chain_valid { "BLAKE3 CHAIN OK" } else { "CHAIN TAMPERED!" }
+    let right_header = if s.stats.lockdown {
+        "PANIC LOCKDOWN ON  |  ${chain_badge}"
+    } else {
+        "Facts:${s.stats.total_facts} (${s.stats.locked_facts} Locked)  Snaps:${s.stats.snapshots_count}  Blocked:${s.stats.blocked_count}  |  ${chain_badge}"
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0u8 }) { mut v =>
+        tui.kit.status_bar(mut v, "top_bar", left_header, right_header)
+
+        let tab_items = Vec.new<tui.kit.TabItem>()
+        tab_items.push(tui.kit.TabItem { label: "1 Memory Spine (Who I Am)" })
+        tab_items.push(tui.kit.TabItem { label: "2 AI Flight Log & 1-ms Undo" })
+        tab_items.push(tui.kit.TabItem { label: "3 Hard Boundaries & Kill-Switch" })
+        tui.kit.tabs(mut v, "nav_tabs", tab_items, s.active_tab)
+
+        if !s.toast_text.is_empty() {
+            tui.kit.toast(mut v, "status_toast", s.toast_kind, s.toast_text)
+        }
+
+        if s.active_tab == 0u64 {
+            draw_memory_tab(mut s, mut v, cyan, green, amber, muted, row_sel_bg)
+        } else if s.active_tab == 1u64 {
+            draw_audit_tab(s, mut v, cyan, green, amber, red, muted, row_sel_bg)
+        } else {
+            draw_boundary_tab(s, mut v, cyan, green, amber, red, muted, row_sel_bg)
+        }
+
+        let hints = Vec.new<tui.kit.KeyHint>()
+        if s.active_tab == 0u64 {
+            hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select" })
+            hints.push(tui.kit.KeyHint { key: "/", label: "Fuzzy Search" })
+            hints.push(tui.kit.KeyHint { key: "l", label: "Lock/Unlock" })
+            hints.push(tui.kit.KeyHint { key: "h", label: "Mute from AI" })
+            hints.push(tui.kit.KeyHint { key: "2", label: "Flight Log & Undo" })
+            hints.push(tui.kit.KeyHint { key: "x", label: "Panic Lockdown" })
+            hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
+        } else if s.active_tab == 1u64 {
+            hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select Event" })
+            hints.push(tui.kit.KeyHint { key: "u", label: "1-ms Undo AI Edit" })
+            hints.push(tui.kit.KeyHint { key: "1", label: "Memory Spine" })
+            hints.push(tui.kit.KeyHint { key: "3", label: "Boundaries" })
+            hints.push(tui.kit.KeyHint { key: "x", label: "Panic Lockdown" })
+            hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
+        } else {
+            hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select Zone" })
+            hints.push(tui.kit.KeyHint { key: "x", label: "Toggle Panic Lockdown" })
+            hints.push(tui.kit.KeyHint { key: "1", label: "Memory Spine" })
+            hints.push(tui.kit.KeyHint { key: "2", label: "Flight Log & Undo" })
+            hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
+        }
+        tui.kit.key_hints(mut v, "bottom_hints", hints)
+    }
+}
+
+priv fn draw_memory_tab(
+    mut s: CockpitState,
+    mut v: tui.View<CockpitMsg>,
+    cyan: tui.Color,
+    green: tui.Color,
+    amber: tui.Color,
+    muted: tui.Color,
+    row_sel_bg: tui.Color,
+) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Hug, gap: 1u8 }) { mut v =>
+            let search_label = if s.searching { "SEARCHING >" } else { "Filter (/):" }
+            v.text(search_label, tui.TextOptions { foreground: cyan, bold: true })
+            tui.text_input_themed(
+                mut v,
+                "mem_search",
+                mut s.search_input,
+                "Press '/' to fuzzy-search facts across Claude, Gemini, ChatGPT, T3 Code...",
+            )
+        }
+
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1u8 }) { mut v =>
+            tui.kit.panel(
+                mut v,
+                "mem_list_panel",
+                "Portable Memory Spine (${s.facts.len()})",
+                tui.Box { width: .Percent { percent: 46u8 }, height: .Fill, gap: 0u8 },
+            ) { mut v =>
+                if s.facts.is_empty() {
+                    v.text("No matching memories.", tui.TextOptions { foreground: muted })
+                } else {
+                    for i in 0u64..s.facts.len() {
+                        let f = s.facts[i].clone()
+                        let is_sel = i == s.selected_fact
+                        let icon = if f.hidden != 0i64 {
+                            "[MUTED]"
+                        } else if f.locked != 0i64 {
+                            "[LOCK]"
+                        } else {
+                            "[LIVE]"
+                        }
+                        let row_fg = if f.hidden != 0i64 {
+                            muted
+                        } else if f.locked != 0i64 {
+                            amber
+                        } else {
+                            green
+                        }
+                        let bg = if is_sel { row_sel_bg } else { tui.Color.default() }
+                        v.row_keyed(
+                            "fact_row_${i}",
+                            tui.Box { width: .Fill, background: bg, padding: tui.Insets.x(1u8), gap: 1u8 },
+                        ) { mut v =>
+                            let marker = if is_sel { ">" } else { " " }
+                            v.text(marker, tui.TextOptions { foreground: cyan, bold: true })
+                            v.text(icon, tui.TextOptions { foreground: row_fg, bold: is_sel })
+                            v.text(
+                                "${f.fact_key} (${f.source_agent})",
+                                tui.TextOptions { width: .Fill, bold: is_sel },
+                            )
+                        }
+                        v.on_click(.SelectRow { idx: i })
+                    }
+                }
+            }
+
+            tui.kit.panel(
+                mut v,
+                "mem_detail_panel",
+                "Selected Human Fact & Sovereignty Controls",
+                tui.Box { width: .Fill, height: .Fill, gap: 1u8 },
+            ) { mut v =>
+                if s.facts.is_empty() || s.selected_fact >= s.facts.len() {
+                    v.text("Select a memory on the left to inspect.", tui.TextOptions { foreground: muted })
+                } else {
+                    let item = s.facts[s.selected_fact].clone()
+                    v.text("Key: ${item.fact_key}", tui.TextOptions { foreground: cyan, bold: true })
+                    v.text("Topic: ${item.topic}   |   Source AI: ${item.source_agent}   |   AI Recalls: ${item.recall_count}x", tui.TextOptions { foreground: muted })
+
+                    let status_line = if item.hidden != 0i64 {
+                        "Status: MUTED FROM AI (Invisible to MCP queries; press 'h' to share again)"
+                    } else if item.locked != 0i64 {
+                        "Status: LOCKED BY HUMAN (All AIs can read; NO AI can overwrite; press 'l' to unlock)"
+                    } else {
+                        "Status: SHARED ACROSS ALL AIs (Press 'l' to lock against AI edits, 'h' to mute)"
+                    }
+                    let st_color = if item.hidden != 0i64 { amber } else if item.locked != 0i64 { amber } else { green }
+                    v.text(status_line, tui.TextOptions { foreground: st_color, bold: true, wrap: true })
+
+                    v.divider()
+                    v.text(item.content, tui.TextOptions { width: .Fill, wrap: true })
+                    v.divider()
+                    v.text("Updated: ${item.updated_at}", tui.TextOptions { foreground: muted })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_audit_tab(
+    s: CockpitState,
+    mut v: tui.View<CockpitMsg>,
+    cyan: tui.Color,
+    green: tui.Color,
+    amber: tui.Color,
+    red: tui.Color,
+    muted: tui.Color,
+    row_sel_bg: tui.Color,
+) {
+    v.row(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+        tui.kit.panel(
+            mut v,
+            "audit_list_panel",
+            "Tamper-Evident AI Flight Log (${s.audits.len()})",
+            tui.Box { width: .Percent { percent: 48u8 }, height: .Fill, gap: 0u8 },
+        ) { mut v =>
+            if s.audits.is_empty() {
+                v.text("No AI events recorded yet.", tui.TextOptions { foreground: muted })
+            } else {
+                let max_rows = std.num.min(s.audits.len(), 18u64)
+                for i in 0u64..max_rows {
+                    let entry = s.audits[i].clone()
+                    let is_sel = i == s.selected_audit
+                    let v_color = if entry.verdict == "BLOCKED" || entry.verdict == "LOCKDOWN_ON" {
+                        red
+                    } else if entry.verdict == "SNAPSHOTTED" {
+                        amber
+                    } else if entry.verdict == "ROLLED_BACK" {
+                        cyan
+                    } else {
+                        green
+                    }
+                    let bg = if is_sel { row_sel_bg } else { tui.Color.default() }
+                    v.row_keyed(
+                        "audit_row_${i}",
+                        tui.Box { width: .Fill, background: bg, padding: tui.Insets.x(1u8), gap: 1u8 },
+                    ) { mut v =>
+                        let marker = if is_sel { ">" } else { " " }
+                        v.text(marker, tui.TextOptions { foreground: cyan, bold: true })
+                        v.text("#${entry.id}", tui.TextOptions { foreground: muted })
+                        v.text("[${entry.verdict}]", tui.TextOptions { foreground: v_color, bold: true })
+                        v.text("${entry.agent}: ${entry.action}", tui.TextOptions { width: .Fill, bold: is_sel })
+                    }
+                    v.on_click(.SelectRow { idx: i })
+                }
+            }
+        }
+
+        tui.kit.panel(
+            mut v,
+            "audit_detail_panel",
+            "Deterministic Inspection & 1-ms Byte Rollback",
+            tui.Box { width: .Fill, height: .Fill, gap: 1u8 },
+        ) { mut v =>
+            if s.audits.is_empty() || s.selected_audit >= s.audits.len() {
+                v.text("Select an event on the left.", tui.TextOptions { foreground: muted })
+            } else {
+                let ev = s.audits[s.selected_audit].clone()
+                v.text("Event #${ev.id}  |  Agent: ${ev.agent}  |  Action: ${ev.action}", tui.TextOptions { foreground: cyan, bold: true })
+                v.text("Target: ${ev.target}", tui.TextOptions { wrap: true })
+                v.text("Verdict: ${ev.verdict} — ${ev.detail}", tui.TextOptions { bold: true, wrap: true })
+                v.text(
+                    "BLAKE3 Chain: ${nucleus_core.short_hash(ev.prev_hash)} -> ${nucleus_core.short_hash(ev.chain_hash)}",
+                    tui.TextOptions { foreground: muted },
+                )
+                v.divider()
+
+                if s.active_snapshot is .Some(snap) {
+                    if snap.rolled_back != 0i64 {
+                        v.text("ROLLBACK STATUS: Reverted back to exact pre-AI bytes!", tui.TextOptions { foreground: green, bold: true })
+                    } else {
+                        v.text("REVERSIBLE SNAPSHOT READY: Press 'u' to restore exact pre-AI bytes in <1ms!", tui.TextOptions { foreground: amber, bold: true, wrap: true })
+                    }
+                    let diff_text = nucleus_core.preview_diff(snap.before_text, snap.after_text)
+                    v.text("Before/After Diff Preview:", tui.TextOptions { foreground: cyan, bold: true })
+                    v.text(diff_text, tui.TextOptions { width: .Fill, wrap: true })
+                } else {
+                    v.text("No file mutation occurred on disk for this event.", tui.TextOptions { foreground: muted })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_boundary_tab(
+    s: CockpitState,
+    mut v: tui.View<CockpitMsg>,
+    cyan: tui.Color,
+    green: tui.Color,
+    amber: tui.Color,
+    red: tui.Color,
+    muted: tui.Color,
+    row_sel_bg: tui.Color,
+) {
+    v.row(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+        tui.kit.panel(
+            mut v,
+            "rules_panel",
+            "Non-Git Folder Boundaries (${s.rules.len()})",
+            tui.Box { width: .Percent { percent: 52u8 }, height: .Fill, gap: 0u8 },
+        ) { mut v =>
+            if s.rules.is_empty() {
+                v.text("Default policy active: all AI writes are auto-snapshotted.", tui.TextOptions { foreground: muted })
+            } else {
+                for i in 0u64..s.rules.len() {
+                    let r = s.rules[i].clone()
+                    let is_sel = i == s.selected_rule
+                    let p_color = if r.policy == "blocked" {
+                        red
+                    } else if r.policy == "readonly" {
+                        amber
+                    } else {
+                        green
+                    }
+                    let bg = if is_sel { row_sel_bg } else { tui.Color.default() }
+                    v.col_keyed(
+                        "rule_row_${i}",
+                        tui.Box { width: .Fill, background: bg, padding: tui.Insets.xy(1u8, 0u8) },
+                    ) { mut v =>
+                        v.text("[${r.policy}] ${r.zone_prefix}", tui.TextOptions { foreground: p_color, bold: true })
+                        v.text("   ${r.note}", tui.TextOptions { foreground: muted })
+                    }
+                    v.on_click(.SelectRow { idx: i })
+                }
+            }
+            v.divider()
+            v.text("[blocked] *.pem / *.key / .ssh/* (Built-in credential shield)", tui.TextOptions { foreground: red })
+        }
+
+        tui.kit.panel(
+            mut v,
+            "airgap_panel",
+            "Compile-Time Blood Guarantees & Kill-Switch",
+            tui.Box { width: .Fill, height: .Fill, gap: 1u8 },
+        ) { mut v =>
+            if s.stats.lockdown {
+                v.text("KILL-SWITCH: PANIC LOCKDOWN ACTIVE", tui.TextOptions { foreground: red, bold: true })
+                v.text("Every connected AI agent is currently frozen in read-only mode. Press 'x' to resume normal rules.", tui.TextOptions { wrap: true })
+            } else {
+                v.text("KILL-SWITCH: SHIELD ARMED (Normal Operation)", tui.TextOptions { foreground: green, bold: true })
+                v.text("Press 'x' at any moment to freeze all AI writes and memory edits across every agent.", tui.TextOptions { wrap: true })
+            }
+            v.divider()
+            v.text("Why Nucleus Is Built in Blood:", tui.TextOptions { foreground: cyan, bold: true })
+            v.text("1. Zero Internet (.Net absent): The Blood compiler mathematically refuses any dependency or function that opens a network socket.", tui.TextOptions { wrap: true })
+            v.text("2. Zero Shell (.Process absent): Nucleus cannot spawn arbitrary shell commands even if an AI is prompt-injected.", tui.TextOptions { wrap: true })
+            v.text("3. Plugs Into Everything: Works alongside T3 Code, Claude Desktop, Cursor, OpenCode, and Antigravity via MCP.", tui.TextOptions { wrap: true })
+        }
+    }
+}
+
+/// Runs the interactive live terminal loop for the Nucleus Human Cockpit.
+pub fn run_cockpit_live(
+    is_demo: bool,
+) -> u8 needs {
+    sql.Db,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Stdio,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let state = match try load_cockpit_state(is_demo) {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("nucleus: ${nucleus_core.format_error(err)}")
+            return 1u8
+        }
+    }
+
+    let config = tui.RunConfig { title: "Nucleus — Personal AI Kernel" }
+    let h = tui.open_host(config)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("nucleus: interactive cockpit requires a TTY (try `nucleus status --demo` or `nucleus --help`).")
+        return 1u8
+    }
+
+    let rt = tui.Runtime.new<CockpitMsg>(
+        110u16,
+        32u16,
+        ui.tokens.Theme.Dark,
+        terminal.caps_from_env(),
+        config,
+    )
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+
+    let ws = h.size()
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let status = 0u8
+    let quit = false
+
+    while !quit && h.is_tty() {
+        if !h.apply(mut rt.modes) {
+            status = 1u8
+            break
+        }
+        let _ = rt.render(h.now(), { mut v => draw_cockpit(mut state, mut v) })
+        if !rt.flush(mut h) {
+            status = 1u8
+            break
+        }
+
+        rt.compact_rx()
+        let deadline = rt.keys.wait_deadline(0u64)
+        let ready = rt.poll_host(mut h, wake, deadline, mut scratch)
+        if ready < 0i32 {
+            status = 1u8
+            break
+        }
+
+        events.clear()
+        rt.step_bytes(b"", h.now(), mut events)
+        for ev in events {
+            if rt.route_event(ev) is .Some(msg_idx) {
+                let routed = rt.view.msgs[msg_idx.to_u64()]
+                apply_cockpit_msg(mut state, routed)
+            } else if handle_cockpit_key(mut state, ev) {
+                quit = true
+                break
+            }
+        }
+    }
+
+    let close_rc = terminal.Host.close(move h)
+    if status != 0u8 || close_rc != 0i32 { 1u8 } else { 0u8 }
+}

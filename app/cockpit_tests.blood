@@ -1,0 +1,60 @@
+namespace nucleus
+
+test "headless cockpit renders all 3 tabs, locks memory, rolls back AI edit, and triggers Panic Lockdown" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        nucleus_core.seed_demo_state("demo_box")?
+
+        let state = load_cockpit_state(true)?
+        let app = tui.TestApp.new<CockpitMsg>(110u16, 30u16)
+
+        // 1. Tab 1 renders Memory Spine with cross-AI facts
+        let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+        assert app.contains("NUCLEUS v0.1.0")
+        assert app.contains("Portable Memory Spine")
+        assert app.contains("communication_style")
+
+        // 2. Switch to Tab 2 (AI Flight Log) via key '2'
+        let quit2 = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 50u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert !quit2
+        assert state.active_tab == 1u64
+        let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+        assert app.contains("Tamper-Evident AI Flight Log")
+        assert app.contains("BLOCKED")
+
+        // Move down to the SNAPSHOTTED launch_script.md event (row index 1) and press 'u' to Undo!
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert state.selected_audit == 1u64
+        let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+        assert app.contains("REVERSIBLE SNAPSHOT READY")
+
+        // Press 'u' (ASCII 117) -> restores original human launch_script.md in MemFs!
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 117u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        let restored = std.sys.Fs.read_text("demo_box/Workspace/launch_script.md")?
+        assert restored.contains("Human Original")
+        assert !restored.contains("omnichannel AI synergy")
+
+        // 3. Switch to Tab 3 (Boundaries & Kill-Switch) and trigger Global Panic Lockdown ('x' = 120)
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 51u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert state.active_tab == 2u64
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 120u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert state.stats.lockdown
+        let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+        assert app.contains("PANIC LOCKDOWN ON")
+        assert nucleus_core.verify_audit_chain()?
+    }
+}

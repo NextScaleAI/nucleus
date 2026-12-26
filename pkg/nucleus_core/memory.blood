@@ -1,0 +1,308 @@
+namespace nucleus_core
+
+/// One curated, portable fact in the human owner's cross-AI Memory Spine.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Fact {
+    pub id: i64,
+    pub topic: str,
+    pub fact_key: str,
+    pub content: str,
+    pub source_agent: str,
+    pub locked: i64,
+    pub hidden: i64,
+    pub recall_count: i64,
+    pub updated_at: str,
+}
+
+/// Structured input for `remember`, preventing transposed string arguments.
+pub struct FactInput {
+    pub topic: str = "General",
+    pub fact_key: str,
+    pub content: str,
+    pub source_agent: str = "ai",
+    pub as_human: bool = false,
+}
+
+/// Outcome of attempting to write or update a memory fact.
+@derive(Eq, Show)
+pub enum RememberVerdict {
+    Saved { fact_key: str }
+    BlockedLockdown { reason: str }
+    BlockedLocked { fact_key: str }
+}
+
+/// Checks whether Global Panic Lockdown is currently active.
+pub fn is_lockdown() -> bool needs { sql.Db } fails { Error } {
+    let val = sql"SELECT v FROM meta WHERE k = 'panic_lockdown'".scalar_opt<str>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    match val {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+/// Enables or disables Global Panic Lockdown, immediately freezing or resuming AI mutations.
+pub fn set_lockdown(enabled: bool, actor: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let flag = if enabled { "1" } else { "0" }
+    let _ = sql"INSERT INTO meta (k, v) VALUES ('panic_lockdown', $flag) ON CONFLICT(k) DO UPDATE SET v = excluded.v".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let verdict = if enabled { "LOCKDOWN_ON" } else { "LOCKDOWN_OFF" }
+    let detail = if enabled {
+        "Global Panic Lockdown enabled: all AI writes and memory mutations frozen"
+    } else {
+        "Global Panic Lockdown lifted: normal boundary rules active"
+    }
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "set_lockdown",
+        target: "kernel://lockdown",
+        verdict,
+        detail,
+    })?
+}
+
+/// Stores or updates a portable memory fact.
+/// When `input.as_human == false`, enforces both Global Panic Lockdown and human `locked` protection.
+pub fn remember(
+    input: FactInput,
+) -> RememberVerdict needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_topic = if input.topic.trim().is_empty() { "General" } else { input.topic.trim() }
+    let clean_key = input.fact_key.trim()
+    let clean_content = input.content.trim()
+    let clean_agent = if input.source_agent.trim().is_empty() { "ai" } else { input.source_agent.trim() }
+    let as_human = input.as_human
+
+    if clean_key.is_empty() || clean_content.is_empty() {
+        fail Error.Policy { message: "fact_key and content cannot be empty" }
+    }
+
+    if !as_human && is_lockdown()? {
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "remember",
+            target: "memory://$clean_key",
+            verdict: "BLOCKED",
+            detail: "Rejected during Global Panic Lockdown",
+        })?
+        return .BlockedLockdown { reason: "Global Panic Lockdown is active" }
+    }
+
+    let existing = sql"SELECT id, topic, fact_key, content, source_agent, locked, hidden, recall_count, updated_at FROM facts WHERE fact_key = $clean_key".query_opt<Fact>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+
+    if existing is .Some(prev) {
+        if !as_human && prev.locked != 0i64 {
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "remember",
+                target: "memory://$clean_key",
+                verdict: "BLOCKED",
+                detail: "AI attempted to overwrite a human-locked memory",
+            })?
+            return .BlockedLocked { fact_key: clean_key }
+        }
+    }
+
+    let stamp = now_rfc3339()
+    let lock_val: i64 = if as_human {
+        match existing {
+            .Some(prev) => prev.locked,
+            .None => 0i64,
+        }
+    } else {
+        0i64
+    }
+
+    let _ = sql"""
+        INSERT INTO facts (topic, fact_key, content, source_agent, locked, hidden, recall_count, updated_at)
+        VALUES ($clean_topic, $clean_key, $clean_content, $clean_agent, $lock_val, 0, 0, $stamp)
+        ON CONFLICT(fact_key) DO UPDATE SET
+            topic = excluded.topic,
+            content = excluded.content,
+            source_agent = excluded.source_agent,
+            updated_at = excluded.updated_at
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+
+    let _ = append_audit(AuditSpec {
+        agent: clean_agent,
+        action: "remember",
+        target: "memory://$clean_key",
+        verdict: "ALLOWED",
+        detail: "Saved under topic '$clean_topic'",
+    })?
+    .Saved { fact_key: clean_key }
+}
+
+/// Locks or unlocks a memory fact so AI agents cannot overwrite or delete it.
+pub fn set_fact_locked(fact_key: str, locked: bool) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let flag: i64 = if locked { 1i64 } else { 0i64 }
+    let stamp = now_rfc3339()
+    let changed = sql"UPDATE facts SET locked = $flag, updated_at = $stamp WHERE fact_key = $fact_key".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    if changed > 0i64 {
+        let label = if locked { "Locked memory against AI overwrites" } else { "Unlocked memory" }
+        let _ = append_audit(AuditSpec {
+            agent: "human",
+            action: "lock_memory",
+            target: "memory://$fact_key",
+            verdict: "ALLOWED",
+            detail: label,
+        })?
+        true
+    } else {
+        false
+    }
+}
+
+/// Hides (mutes) or un-hides a memory fact from AI queries without deleting it.
+pub fn set_fact_hidden(fact_key: str, hidden: bool) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let flag: i64 = if hidden { 1i64 } else { 0i64 }
+    let stamp = now_rfc3339()
+    let changed = sql"UPDATE facts SET hidden = $flag, updated_at = $stamp WHERE fact_key = $fact_key".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    if changed > 0i64 {
+        let label = if hidden { "Muted memory from AI visibility" } else { "Restored memory to AI visibility" }
+        let _ = append_audit(AuditSpec {
+            agent: "human",
+            action: "hide_memory",
+            target: "memory://$fact_key",
+            verdict: "ALLOWED",
+            detail: label,
+        })?
+        true
+    } else {
+        false
+    }
+}
+
+/// Permanently deletes a memory fact (human action).
+pub fn delete_fact(fact_key: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let changed = sql"DELETE FROM facts WHERE fact_key = $fact_key".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    if changed > 0i64 {
+        let _ = append_audit(AuditSpec {
+            agent: "human",
+            action: "delete_memory",
+            target: "memory://$fact_key",
+            verdict: "ALLOWED",
+            detail: "Deleted by human owner",
+        })?
+        true
+    } else {
+        false
+    }
+}
+
+/// Lists stored memory facts ordered by locked status, topic, and key.
+pub fn list_facts(include_hidden: bool) -> Vec<Fact> needs { sql.Db } fails { Error } {
+    if include_hidden {
+        sql"SELECT id, topic, fact_key, content, source_agent, locked, hidden, recall_count, updated_at FROM facts ORDER BY locked DESC, topic ASC, fact_key ASC".query_as<Fact>() catch {
+            e => fail Error.Sql { message: std.text.show(e) }
+        }
+    } else {
+        sql"SELECT id, topic, fact_key, content, source_agent, locked, hidden, recall_count, updated_at FROM facts WHERE hidden = 0 ORDER BY locked DESC, topic ASC, fact_key ASC".query_as<Fact>() catch {
+            e => fail Error.Sql { message: std.text.show(e) }
+        }
+    }
+}
+
+/// Fuzzy-searches the Memory Spine using Blood's zero-allocation Smith-Waterman ranker.
+pub fn recall(
+    query: str,
+    limit: u64,
+    for_agent: str,
+    include_hidden: bool,
+) -> Vec<Fact> needs { sql.Db, std.sys.Clock } fails { Error } {
+    let all = list_facts(include_hidden)?
+    let trimmed = query.trim()
+    let cap = if limit == 0u64 { 25u64 } else { limit }
+    let results = Vec.new<Fact>()
+
+    if trimmed.is_empty() {
+        let count = std.num.min(cap, all.len())
+        for i in 0u64..count {
+            results.push(all[i].clone())
+        }
+    } else {
+        let haystacks = Vec.new<str>()
+        for item in all {
+            haystacks.push("${item.topic} ${item.fact_key} ${item.content} ${item.source_agent}")
+        }
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let ranked = matcher.rank_lines(trimmed, haystacks.view_of(), cap, .Fuzzy)
+        for hit in ranked {
+            results.push(all[hit.index].clone())
+        }
+    }
+
+    if !for_agent.is_empty() && for_agent != "human_ui" {
+        for matched in results {
+            let fid = matched.id
+            let _ = sql"UPDATE facts SET recall_count = recall_count + 1 WHERE id = $fid".exec() catch {
+                e => fail Error.Sql { message: std.text.show(e) }
+            }
+        }
+        let summary = "Query '${trimmed}' matched ${results.len()} memory item(s)"
+        let _ = append_audit(AuditSpec {
+            agent: for_agent.clone(),
+            action: "recall",
+            target: "memory://search",
+            verdict: "ALLOWED",
+            detail: summary,
+        })?
+    }
+
+    results
+}
+
+/// Compiles a high-signal Constitutional Briefing any newly connected AI model can read on Turn 1.
+pub fn briefing(for_agent: str) -> str needs { sql.Db, std.sys.Clock } fails { Error } {
+    let facts = list_facts(false)?
+    let rules = list_rules()?
+    let locked_down = is_lockdown()?
+
+    let out = "# NUCLEUS HUMAN BRIEFING (Air-Gapped Personal AI Kernel)\n"
+    if locked_down {
+        out.push("STATUS: GLOBAL PANIC LOCKDOWN ACTIVE (Read-only; all writes & memory mutations blocked).\n\n")
+    } else {
+        out.push("STATUS: Shield Active (Compile-time guaranteed: NO .Net, NO .Process).\n\n")
+    }
+
+    out.push("## Shared Human Memory Spine (${facts.len()} visible facts)\n")
+    if facts.is_empty() {
+        out.push("- (No public facts recorded yet)\n")
+    } else {
+        for f in facts {
+            let pin = if f.locked != 0i64 { " [LOCKED]" } else { "" }
+            out.push("- [${f.topic}] ${f.fact_key}${pin}: ${f.content} (via ${f.source_agent})\n")
+        }
+    }
+
+    out.push("\n## Deterministic Boundary Rules (${rules.len()} zones)\n")
+    if rules.is_empty() {
+        out.push("- Default policy: snapshot-before-write\n")
+    } else {
+        for r in rules {
+            out.push("- ${r.zone_prefix} => ${r.policy} (${r.note})\n")
+        }
+    }
+
+    if !for_agent.is_empty() && for_agent != "human_ui" {
+        let _ = append_audit(AuditSpec {
+            agent: for_agent.clone(),
+            action: "briefing",
+            target: "kernel://briefing",
+            verdict: "ALLOWED",
+            detail: "Delivered ${facts.len()} facts and ${rules.len()} boundary rules",
+        })?
+    }
+    out
+}

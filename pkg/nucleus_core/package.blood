@@ -1,0 +1,14 @@
+/// Core air-gapped personal AI kernel (`namespace nucleus_core`).
+/// Compiler-enforced capability ceiling: NO `.Net` (internet) and NO `.Process` (shell execution).
+Package {
+    name: "nucleus_core"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

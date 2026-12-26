@@ -1,0 +1,396 @@
+namespace nucleus_core
+
+/// One deterministic filesystem boundary policy (`"blocked"`, `"snapshot"`, or `"readonly"`).
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Rule {
+    pub id: i64,
+    pub zone_prefix: str,
+    pub policy: str,
+    pub note: str,
+    pub updated_at: str,
+}
+
+/// One BLAKE3-chained record in the tamper-evident AI Flight Log.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct AuditEntry {
+    pub id: i64,
+    pub created_at: str,
+    pub agent: str,
+    pub action: str,
+    pub target: str,
+    pub verdict: str,
+    pub detail: str,
+    pub prev_hash: str,
+    pub chain_hash: str,
+}
+
+/// Byte-exact pre-write snapshot stored before any permitted AI file mutation.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Snapshot {
+    pub audit_id: i64,
+    pub path: str,
+    pub existed_before: i64,
+    pub before_text: str,
+    pub after_text: str,
+    pub before_hash: str,
+    pub after_hash: str,
+    pub rolled_back: i64,
+}
+
+/// Structured payload for appending a tamper-evident AI Flight Log record.
+pub struct AuditSpec {
+    pub agent: str,
+    pub action: str,
+    pub target: str,
+    pub verdict: str,
+    pub detail: str,
+}
+
+/// Aggregate kernel health metrics displayed in the Cockpit header.
+@derive(std.Json, Eq, Show, Copy)
+pub struct Stats {
+    pub total_facts: i64,
+    pub locked_facts: i64,
+    pub total_rules: i64,
+    pub snapshots_count: i64,
+    pub blocked_count: i64,
+    pub lockdown: bool,
+    pub chain_valid: bool,
+}
+
+/// Outcome of a guarded AI file write request.
+@derive(Eq, Show)
+pub enum WriteOutcome {
+    Snapshotted { audit_id: i64, clean_target: str }
+    Blocked { audit_id: i64, reason: str }
+}
+
+@derive(sql.Row, Copy)
+priv struct IdRow {
+    pub id: i64,
+}
+
+priv fn compute_chain_link(
+    prev_hash: str,
+    created_at: str,
+    spec: AuditSpec,
+) -> str {
+    blake3_hex("${prev_hash}|${created_at}|${spec.agent}|${spec.action}|${spec.target}|${spec.verdict}|${spec.detail}")
+}
+
+/// Appends a new event to the BLAKE3 hash-chained AI Flight Log and returns its `audit_id`.
+pub fn append_audit(
+    spec: AuditSpec,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { Error } {
+    let prev = sql"SELECT chain_hash FROM audit_log ORDER BY id DESC LIMIT 1".scalar_opt<str>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let prev_hash = prev ?? "GENESIS"
+    let created_at = now_rfc3339()
+    let agent = spec.agent.clone()
+    let action = spec.action.clone()
+    let target = spec.target.clone()
+    let verdict = spec.verdict.clone()
+    let detail = spec.detail.clone()
+    let chain_hash = compute_chain_link(prev_hash, created_at, spec)
+
+    let inserted = sql"""
+        INSERT INTO audit_log (created_at, agent, action, target, verdict, detail, prev_hash, chain_hash)
+        VALUES ($created_at, $agent, $action, $target, $verdict, $detail, $prev_hash, $chain_hash)
+        RETURNING id
+    """.returning_one<IdRow>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    inserted.id
+}
+
+/// Recomputes every BLAKE3 link from `GENESIS` to prove no audit row was tampered with or deleted.
+pub fn verify_audit_chain() -> bool needs { sql.Db } fails { Error } {
+    let rows = sql"SELECT id, created_at, agent, action, target, verdict, detail, prev_hash, chain_hash FROM audit_log ORDER BY id ASC".query_as<AuditEntry>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let expected_prev = "GENESIS"
+    for row in rows {
+        if row.prev_hash != expected_prev {
+            return false
+        }
+        let expected_hash = compute_chain_link(
+            row.prev_hash,
+            row.created_at,
+            AuditSpec {
+                agent: row.agent.clone(),
+                action: row.action.clone(),
+                target: row.target.clone(),
+                verdict: row.verdict.clone(),
+                detail: row.detail.clone(),
+            },
+        )
+        if row.chain_hash != expected_hash {
+            return false
+        }
+        expected_prev = row.chain_hash.clone()
+    }
+    true
+}
+
+/// Adds or updates a folder/path boundary rule (`"blocked"`, `"snapshot"`, or `"readonly"`).
+pub fn set_rule(zone_prefix: str, policy: str, note: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_zone = clean_path(zone_prefix)
+    let clean_policy = policy.trim()
+    if clean_policy != "blocked" && clean_policy != "snapshot" && clean_policy != "readonly" {
+        fail Error.Policy { message: "policy must be 'blocked', 'snapshot', or 'readonly'" }
+    }
+    let clean_note = if note.trim().is_empty() { "Human boundary rule" } else { note.trim() }
+    let stamp = now_rfc3339()
+
+    let _ = sql"""
+        INSERT INTO rules (zone_prefix, policy, note, updated_at)
+        VALUES ($clean_zone, $clean_policy, $clean_note, $stamp)
+        ON CONFLICT(zone_prefix) DO UPDATE SET
+            policy = excluded.policy,
+            note = excluded.note,
+            updated_at = excluded.updated_at
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let _ = append_audit(AuditSpec {
+        agent: "human",
+        action: "set_rule",
+        target: clean_zone,
+        verdict: "ALLOWED",
+        detail: "Policy set to '${clean_policy}' (${clean_note})",
+    })?
+}
+
+/// Removes a boundary rule by zone prefix.
+pub fn remove_rule(zone_prefix: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_zone = clean_path(zone_prefix)
+    let changed = sql"DELETE FROM rules WHERE zone_prefix = $clean_zone".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    if changed > 0i64 {
+        let _ = append_audit(AuditSpec {
+            agent: "human",
+            action: "remove_rule",
+            target: clean_zone,
+            verdict: "ALLOWED",
+            detail: "Removed boundary rule",
+        })?
+        true
+    } else {
+        false
+    }
+}
+
+/// Lists all configured deterministic boundary rules.
+pub fn list_rules() -> Vec<Rule> needs { sql.Db } fails { Error } {
+    sql"SELECT id, zone_prefix, policy, note, updated_at FROM rules ORDER BY policy ASC, zone_prefix ASC".query_as<Rule>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Evaluates a candidate path against Global Panic Lockdown, sensitive filename patterns,
+/// and the most specific matching boundary zone rule.
+pub fn evaluate_path(target_path: str) -> (str, str) needs { sql.Db } fails { Error } {
+    if is_lockdown()? {
+        return ("blocked", "Global Panic Lockdown is active")
+    }
+    let clean = clean_path(target_path)
+    if clean == ".." || clean.starts_with("../") {
+        return ("blocked", "Relative parent traversal outside workspace is forbidden")
+    }
+    if clean.ends_with(".pem") || clean.ends_with(".key") || clean.contains("/.ssh/") || clean.starts_with(".ssh/") {
+        return ("blocked", "Built-in credential & keyfile shield (.pem/.key/.ssh)")
+    }
+
+    let rules = list_rules()?
+    let best_policy = "snapshot"
+    let best_reason = "Default snapshot-before-write protection"
+    let best_len: u64 = 0
+    let matched_any = false
+
+    for r in rules {
+        if path_in_zone(clean, r.zone_prefix) {
+            let zlen = r.zone_prefix.len()
+            if !matched_any || zlen > best_len || (zlen == best_len && r.policy == "blocked") {
+                matched_any = true
+                best_len = zlen
+                best_policy = r.policy.clone()
+                best_reason = "${r.zone_prefix} (${r.note})"
+            }
+        }
+    }
+    (best_policy, best_reason)
+}
+
+/// Executes an AI file write strictly inside human boundary rules, taking an automatic
+/// byte-exact pre-write snapshot in SQLite before touching the filesystem.
+pub fn guarded_write(
+    target_path: str,
+    new_text: str,
+    agent: str,
+) -> WriteOutcome needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let clean = clean_path(target_path)
+    let clean_agent = if agent.trim().is_empty() { "ai" } else { agent.trim() }
+    let (policy, reason) = evaluate_path(clean)?
+
+    if policy == "blocked" || policy == "readonly" {
+        let msg = "Blocked by '${policy}' boundary: ${reason}"
+        let audit_id = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "guarded_write",
+            target: clean,
+            verdict: "BLOCKED",
+            detail: msg.clone(),
+        })?
+        return .Blocked { audit_id, reason: msg }
+    }
+
+    let existed = std.sys.Fs.exists(clean) catch {
+        e => fail Error.Io { message: std.text.show(e) }
+    }
+    let before_text = if existed {
+        std.sys.Fs.read_text(clean) catch {
+            std.sys.IoError { .. } => fail Error.Io { message: "failed reading ${clean}" }
+            std.Malformed { .. } => fail Error.Io { message: "non-UTF-8 content in ${clean}" }
+        }
+    } else {
+        ""
+    }
+
+    if (try std.path.parent(clean)) is .Ok(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." {
+            std.sys.Fs.make_dir_all(parent_dir) catch {
+                e => fail Error.Io { message: std.text.show(e) }
+            }
+        }
+    }
+
+    let before_hash = blake3_hex(before_text)
+    let after_hash = blake3_hex(new_text)
+
+    std.sys.Fs.write(clean, std.bytes.of_str(new_text)) catch {
+        e => fail Error.Io { message: std.text.show(e) }
+    }
+
+    let summary = if existed {
+        "Snapshotted pre-AI state (${before_text.len()}B -> ${new_text.len()}B) under ${reason}"
+    } else {
+        "Snapshotted new AI file creation (${new_text.len()}B) under ${reason}"
+    }
+    let audit_id = append_audit(AuditSpec {
+        agent: clean_agent,
+        action: "guarded_write",
+        target: clean.clone(),
+        verdict: "SNAPSHOTTED",
+        detail: summary,
+    })?
+    let existed_flag: i64 = if existed { 1i64 } else { 0i64 }
+
+    let _ = sql"""
+        INSERT INTO snapshots (audit_id, path, existed_before, before_text, after_text, before_hash, after_hash, rolled_back)
+        VALUES ($audit_id, $clean, $existed_flag, $before_text, $new_text, $before_hash, $after_hash, 0)
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+
+    .Snapshotted { audit_id, clean_target: clean }
+}
+
+/// Teleports an AI-modified file back to its exact pre-AI bytes (or removes a newly created AI file).
+pub fn rollback_action(
+    audit_id: i64,
+    actor: str,
+) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let found = get_snapshot(audit_id)?
+    let .Some(snap) = found else {
+        fail Error.NotFound { message: "No reversible snapshot recorded for audit #${audit_id}" }
+    }
+
+    if snap.rolled_back != 0i64 {
+        fail Error.Policy { message: "Snapshot #${audit_id} (${snap.path}) was already rolled back" }
+    }
+
+    if snap.existed_before != 0i64 {
+        if (try std.path.parent(snap.path)) is .Ok(parent_dir) {
+            if !parent_dir.is_empty() && parent_dir != "." {
+                std.sys.Fs.make_dir_all(parent_dir) catch {
+                    e => fail Error.Io { message: std.text.show(e) }
+                }
+            }
+        }
+        std.sys.Fs.write(snap.path, std.bytes.of_str(snap.before_text)) catch {
+            e => fail Error.Io { message: std.text.show(e) }
+        }
+    } else {
+        let still_there = std.sys.Fs.exists(snap.path) catch {
+            e => fail Error.Io { message: std.text.show(e) }
+        }
+        if still_there {
+            std.sys.Fs.remove(snap.path) catch {
+                e => fail Error.Io { message: std.text.show(e) }
+            }
+        }
+    }
+
+    let _ = sql"UPDATE snapshots SET rolled_back = 1 WHERE audit_id = $audit_id".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+
+    let msg = if snap.existed_before != 0i64 {
+        "Restored ${snap.path} to exact pre-AI BLAKE3 ${short_hash(snap.before_hash)}"
+    } else {
+        "Removed AI-created file ${snap.path}"
+    }
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "rollback",
+        target: snap.path.clone(),
+        verdict: "ROLLED_BACK",
+        detail: "Reverted action #${audit_id}: ${msg}",
+    })?
+    msg
+}
+
+/// Lists the most recent AI Flight Log audit entries (newest first).
+pub fn list_audit(limit: u64) -> Vec<AuditEntry> needs { sql.Db } fails { Error } {
+    let cap: i64 = if limit == 0u64 { 50i64 } else { limit.to_i64() }
+    sql"SELECT id, created_at, agent, action, target, verdict, detail, prev_hash, chain_hash FROM audit_log ORDER BY id DESC LIMIT $cap".query_as<AuditEntry>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Looks up the stored before/after byte snapshot for a given audit entry ID.
+pub fn get_snapshot(audit_id: i64) -> Option<Snapshot> needs { sql.Db } fails { Error } {
+    sql"SELECT audit_id, path, existed_before, before_text, after_text, before_hash, after_hash, rolled_back FROM snapshots WHERE audit_id = $audit_id".query_opt<Snapshot>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Computes summary counters and BLAKE3 audit-chain validity for the Human Cockpit status bar.
+pub fn kernel_stats() -> Stats needs { sql.Db } fails { Error } {
+    let total_facts = sql"SELECT count(*) FROM facts".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let locked_facts = sql"SELECT count(*) FROM facts WHERE locked = 1".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let total_rules = sql"SELECT count(*) FROM rules".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let snapshots_count = sql"SELECT count(*) FROM snapshots WHERE rolled_back = 0".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let blocked_count = sql"SELECT count(*) FROM audit_log WHERE verdict = 'BLOCKED'".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    Stats {
+        total_facts,
+        locked_facts,
+        total_rules,
+        snapshots_count,
+        blocked_count,
+        lockdown: is_lockdown()?,
+        chain_valid: verify_audit_chain()?,
+    }
+}

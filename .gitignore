@@ -1,0 +1,8 @@
+.blood/
+/nucleus
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+.DS_Store
+__pycache__/

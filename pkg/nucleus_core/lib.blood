@@ -1,0 +1,207 @@
+namespace nucleus_core
+
+/// Errors surfaced by the Nucleus personal AI kernel.
+@derive(Eq, Show)
+pub enum Error {
+    Sql { message: str }
+    Io { message: str }
+    Mcp { message: str }
+    Policy { message: str }
+    NotFound { message: str }
+}
+
+/// Formats a descriptive message for any Nucleus error.
+pub fn format_error(err: Error) -> str {
+    match err {
+        .Sql { message } => "sql error: $message",
+        .Io { message } => "io error: $message",
+        .Mcp { message } => "mcp error: $message",
+        .Policy { message } => "policy error: $message",
+        .NotFound { message } => "not found: $message",
+    }
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n & 15u8 {
+        0u8 => "0",
+        1u8 => "1",
+        2u8 => "2",
+        3u8 => "3",
+        4u8 => "4",
+        5u8 => "5",
+        6u8 => "6",
+        7u8 => "7",
+        8u8 => "8",
+        9u8 => "9",
+        10u8 => "a",
+        11u8 => "b",
+        12u8 => "c",
+        13u8 => "d",
+        14u8 => "e",
+        _ => "f",
+    }
+}
+
+/// Computes a 64-character lowercase hexadecimal BLAKE3 digest of `payload`.
+pub fn blake3_hex(payload: str) -> str {
+    let raw = std.bytes.of_str(payload)
+    let digest = std.hash.blake3(raw.view_of())
+    let out = ""
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push(hex_nibble(b >> 4u8))
+        out.push(hex_nibble(b))
+    }
+    out
+}
+
+/// Returns the first 12 hex characters of a hash for compact cockpit display.
+pub fn short_hash(full_hex: str) -> str {
+    if full_hex.len() <= 12u64 {
+        return full_hex.clone()
+    }
+    let end = full_hex.floor_char_boundary(12u64)
+    full_hex[0u64..end]
+}
+
+/// Current UTC timestamp formatted as RFC 3339 using the active `std.sys.Clock` layer.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Normalizes a filesystem path, collapsing `.` and `..` segments so traversal strings
+/// such as ` safe/../Taxes_2026/secret.csv ` cannot escape a protected boundary zone.
+pub fn clean_path(raw: str) -> str {
+    let trimmed = raw.trim().replace("\\", "/")
+    if trimmed.is_empty() {
+        return "."
+    }
+    let absolute = trimmed.starts_with("/")
+    let parts = trimmed.split("/")
+    let stack = Vec.new<str>()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            // Skip redundant empty and current-dir segments
+        } else if part == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                if (try stack.pop()) is .Err(_) {}
+            } else if !absolute {
+                stack.push("..")
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    if stack.is_empty() {
+        return if absolute { "/" } else { "." }
+    }
+    let joined = std.text.join(stack, "/")
+    if absolute {
+        "/$joined"
+    } else {
+        joined
+    }
+}
+
+/// Checks whether `target_path` falls inside `zone_prefix` on a clean path-segment boundary.
+pub fn path_in_zone(target_path: str, zone_prefix: str) -> bool {
+    let target = clean_path(target_path)
+    let zone = clean_path(zone_prefix)
+    if zone == "." || zone == "/" {
+        return true
+    }
+    if target == zone {
+        return true
+    }
+    let prefix = "$zone/"
+    target.starts_with(prefix)
+}
+
+/// Builds a compact, human-readable `-` / `+` line diff between two snapshots for the cockpit.
+pub fn preview_diff(before_text: str, after_text: str) -> str {
+    if before_text == after_text {
+        return "  (no text changes)"
+    }
+    let before_lines = before_text.lines()
+    let after_lines = after_text.lines()
+    let out = ""
+    let shown: u64 = 0
+    for line in before_lines {
+        if !after_lines.contains(line) && shown < 10u64 {
+            out.push("- ")
+            out.push(line)
+            out.push("\n")
+            shown += 1u64
+        }
+    }
+    for line in after_lines {
+        if !before_lines.contains(line) && shown < 20u64 {
+            out.push("+ ")
+            out.push(line)
+            out.push("\n")
+            shown += 1u64
+        }
+    }
+    if out.is_empty() {
+        "  (whitespace or line-order change)"
+    } else {
+        out.trim()
+    }
+}
+
+/// Initializes the local SQLite schema for both the Memory Spine and Boundary/Audit Engine.
+pub fn init_schema() needs { sql.Db } fails { Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        INSERT OR IGNORE INTO meta (k, v) VALUES ('panic_lockdown', '0');
+
+        CREATE TABLE IF NOT EXISTS facts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic TEXT NOT NULL,
+            fact_key TEXT NOT NULL UNIQUE,
+            content TEXT NOT NULL,
+            source_agent TEXT NOT NULL,
+            locked INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            recall_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            zone_prefix TEXT NOT NULL UNIQUE,
+            policy TEXT NOT NULL,
+            note TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            agent TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            chain_hash TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS snapshots (
+            audit_id INTEGER PRIMARY KEY,
+            path TEXT NOT NULL,
+            existed_before INTEGER NOT NULL,
+            before_text TEXT NOT NULL,
+            after_text TEXT NOT NULL,
+            before_hash TEXT NOT NULL,
+            after_hash TEXT NOT NULL,
+            rolled_back INTEGER NOT NULL DEFAULT 0
+        );
+    """
+    sql.exec_script(ddl) catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}

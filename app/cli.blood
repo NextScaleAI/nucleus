@@ -1,0 +1,442 @@
+namespace nucleus
+
+/// Resolves the SQLite database path and demo sandbox root based on CLI flags and `$HOME`.
+pub fn resolve_paths(is_demo: bool, custom_db: Option<str>) -> (str, str) needs { std.sys.Env } {
+    if custom_db is .Some(p) {
+        return (p.clone(), "/tmp/nucleus-demo")
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.path.join(home, ".local/share/nucleus")
+    if is_demo {
+        let demo_root = std.path.join(base, "demo_sandbox")
+        let demo_db = std.path.join(demo_root, "nucleus_demo.db")
+        (demo_db, demo_root)
+    } else {
+        let live_db = std.path.join(base, "nucleus.db")
+        (live_db, base)
+    }
+}
+
+/// Writes UTF-8 text to stdout, reporting I/O errors to stderr.
+pub fn write_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("nucleus: stdout write failed")
+    }
+}
+
+/// Ensures parent folders exist before opening the SQLite database file.
+pub fn ensure_db_parent(db_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.path.parent(db_path)) is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("nucleus: could not create ${dir}")
+            }
+        }
+    }
+}
+
+/// Runs the pure-Blood MCP stdio server for Claude Desktop, T3 Code (`t3code`),
+/// Cursor, OpenCode, and Google Antigravity.
+pub fn run_mcp_server() -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (try nucleus_core.init_schema()) is .Err(err) {
+        std.sys.Stdio.eprintln("nucleus serve: ${nucleus_core.format_error(err)}")
+        return 1u8
+    }
+    let session = match try nucleus_core.new_mcp_session() {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("nucleus serve: ${nucleus_core.format_error(err)}")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_ev = runner.next(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("nucleus serve: ${e.message}")
+                return 1u8
+            }
+        }
+        let .Some(ev) = move next_ev else {
+            break
+        }
+        match move ev {
+            .CallTool { call } => {
+                let res = nucleus_core.dispatch_mcp_tool(call)
+                let _ = session.reply_tool(call.id, move res)
+            }
+            _ => ()
+        }
+    }
+    if (try runner.flush(mut session)) is .Err(e) {
+        std.sys.Stdio.eprintln("nucleus serve flush: ${e.message}")
+        return 1u8
+    }
+    0u8
+}
+
+/// Prints ready-to-paste MCP integration JSON for T3 Code, Claude Desktop, Cursor, OpenCode, and Antigravity.
+pub fn print_mcp_config(bin_hint: str) needs { std.sys.Stdio } {
+    let text = """
+# Plug Nucleus Into Every AI You Use (One Shared Air-Gapped Brain + Safety Boundary)
+
+Add this MCP server entry to **T3 Code** (Settings -> Tools -> Add MCP),
+**Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`),
+**OpenCode**, or **Google Antigravity**:
+
+```json
+{
+  "mcpServers": {
+    "nucleus": {
+      "command": "${bin_hint}",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+Or register directly from your terminal:
+  claude mcp add nucleus -- ${bin_hint} serve
+  codex mcp add nucleus -- ${bin_hint} serve
+"""
+    write_stdout(text)
+}
+
+/// Prints plain-English CLI help for both everyday non-coders and developers.
+pub fn print_help() needs { std.sys.Stdio } {
+    let help = """
+NUCLEUS v0.1.0 — Your Air-Gapped Personal AI Kernel (Built in Blood)
+  Portable Memory Across Every AI  +  Deterministic Boundaries & 1-ms Undo
+  Compile-time guaranteed: NO .Net (internet) and NO .Process (shell execution).
+
+EVERYDAY COMMANDS:
+  nucleus                         Open your live Human Sovereign Cockpit (TUI)
+  nucleus demo [--reset]          Open interactive Demo Cockpit pre-loaded for exploring/filming
+  nucleus status [--demo]         Show kernel health, memory counts, and BLAKE3 chain check
+  nucleus briefing [--demo]       Show the exact Constitutional Briefing AIs receive
+
+MEMORY SPINE (WHO I AM):
+  nucleus remember <key> <text> [--topic TOPIC] [--lock] [--demo]
+  nucleus recall [query] [--demo]
+
+HARD BOUNDARIES & 1-MS UNDO (WHAT AI MAY TOUCH):
+  nucleus block <folder> [--note TEXT] [--demo]
+  nucleus protect <folder> [--note TEXT] [--demo]
+  nucleus simulate-write <path> <text> [--agent NAME] [--demo]
+  nucleus audit [--demo]
+  nucleus undo <audit_id> [--demo]
+  nucleus lockdown <on|off> [--demo]
+
+CONNECT YOUR AIs (T3 Code, Claude, Cursor, OpenCode, Antigravity):
+  nucleus serve [--db PATH]       Start the pure-Blood MCP stdio server
+  nucleus mcp-config              Print copy-paste MCP setup for all AI tools
+"""
+    write_stdout(help)
+}
+
+/// Renders a headless plain-text snapshot of one Cockpit tab (`0`, `1`, or `2`) for automated verification and video capture.
+pub fn dump_cockpit_screen(tab: u64, row_idx: u64, is_demo: bool) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let state = match try load_cockpit_state(is_demo) {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+            return 1u8
+        }
+    }
+    state.active_tab = tab % 3u64
+    apply_cockpit_row_only(mut state, row_idx)
+    let app = tui.TestApp.new<CockpitMsg>(142u16, 28u16)
+    let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+    let out = "${app.text()}\n"
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())) is .Err(_) {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn apply_cockpit_row_only(mut s: CockpitState, idx: u64) needs { sql.Db } {
+    if s.active_tab == 0u64 && idx < s.facts.len() {
+        s.selected_fact = idx
+    } else if s.active_tab == 1u64 && idx < s.audits.len() {
+        s.selected_audit = idx
+        if (try nucleus_core.get_snapshot(s.audits[idx].id)) is .Ok(snap) {
+            s.active_snapshot = snap
+        }
+    } else if s.active_tab == 2u64 && idx < s.rules.len() {
+        s.selected_rule = idx
+    }
+}
+
+/// Executes non-TUI CLI commands against the active SQLite database.
+pub fn run_cli_verb(
+    verb: str,
+    rest: Vec<str>,
+    is_demo: bool,
+) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (try nucleus_core.init_schema()) is .Err(err) {
+        std.sys.Stdio.eprintln("nucleus: ${nucleus_core.format_error(err)}")
+        return 1u8
+    }
+
+    if verb == "status" {
+        let st = match try nucleus_core.kernel_stats() {
+            .Ok(x) => x,
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+        let shield = if st.lockdown { "PANIC LOCKDOWN (FROZEN)" } else { "ACTIVE" }
+        let chain = if st.chain_valid { "VERIFIED (BLAKE3 intact)" } else { "TAMPER DETECTED" }
+        let msg = """
+NUCLEUS KERNEL STATUS
+  Air-Gap Proof : Compile-time verified (NO .Net, NO .Process)
+  Shield Mode   : ${shield}
+  Audit Chain   : ${chain}
+  Memory Facts  : ${st.total_facts} (${st.locked_facts} human-locked)
+  Boundary Zones: ${st.total_rules}
+  Active Snaps  : ${st.snapshots_count} reversible AI file snapshot(s)
+  Blocked Hits  : ${st.blocked_count} rogue AI attempt(s) stopped
+"""
+        write_stdout(msg)
+        return 0u8
+    }
+
+    if verb == "briefing" {
+        match try nucleus_core.briefing("human_ui") {
+            .Ok(text) => {
+                write_stdout(text)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "remember" {
+        if rest.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: nucleus remember <key> <content> [--topic TOPIC] [--lock]")
+            return 2u8
+        }
+        let key = rest[0u64].clone()
+        let content = rest[1u64].clone()
+        let topic = flag_value(rest, "--topic") ?? "Preferences"
+        let lock_it = has_flag(rest, "--lock")
+
+        match try nucleus_core.remember(nucleus_core.FactInput {
+            topic: topic.clone(),
+            fact_key: key.clone(),
+            content,
+            source_agent: "human",
+            as_human: true,
+        }) {
+            .Ok(_) => {
+                if lock_it {
+                    if (try nucleus_core.set_fact_locked(key, true)) is .Err(err) {
+                        std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                        return 1u8
+                    }
+                }
+                let suffix = if lock_it { " [LOCKED]" } else { "" }
+                let line = "Saved '${key}'${suffix} under [${topic}].\n"
+                write_stdout(line)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "recall" {
+        let query = if rest.is_empty() || rest[0u64].starts_with("--") { "" } else { rest[0u64] }
+        match try nucleus_core.recall(query, 25u64, "human_ui", true) {
+            .Ok(items) => {
+                let out = ""
+                if items.is_empty() {
+                    out.push("No matching memories.\n")
+                } else {
+                    for f in items {
+                        let badge = if f.hidden != 0i64 {
+                            " [MUTED]"
+                        } else if f.locked != 0i64 {
+                            " [LOCKED]"
+                        } else {
+                            ""
+                        }
+                        out.push("- [${f.topic}] ${f.fact_key}${badge}: ${f.content} (via ${f.source_agent})\n")
+                    }
+                }
+                write_stdout(out)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "block" || verb == "protect" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: nucleus ${verb} <folder> [--note TEXT]")
+            return 2u8
+        }
+        let folder = rest[0u64].clone()
+        let policy = if verb == "block" { "blocked" } else { "snapshot" }
+        let default_note = if verb == "block" {
+            "Blocked by human owner — zero AI access"
+        } else {
+            "Protected zone — automatic byte-exact snapshot before AI edits"
+        }
+        let note = flag_value(rest, "--note") ?? default_note
+        match try nucleus_core.set_rule(folder, policy, note) {
+            .Ok(_) => {
+                let line = "Boundary rule active: ${nucleus_core.clean_path(folder)} => ${policy} (${note})\n"
+                write_stdout(line)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "simulate-write" {
+        if rest.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: nucleus simulate-write <path> <text> [--agent NAME]")
+            return 2u8
+        }
+        let target = rest[0u64].clone()
+        let body = rest[1u64].clone()
+        let agent = flag_value(rest, "--agent") ?? "ai_agent"
+        match try nucleus_core.guarded_write(target, body, agent) {
+            .Ok(outcome) => match outcome {
+                .Snapshotted { audit_id, clean_target } => {
+                    let line = "SNAPSHOTTED & WRITTEN: ${clean_target} (undo anytime with: nucleus undo ${audit_id})\n"
+                    write_stdout(line)
+                    return 0u8
+                }
+                .Blocked { audit_id, reason } => {
+                    std.sys.Stdio.eprintln("BLOCKED BY NUCLEUS (#${audit_id}): ${reason}")
+                    return 3u8
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "audit" {
+        match try nucleus_core.list_audit(25u64) {
+            .Ok(rows) => {
+                let out = ""
+                for r in rows {
+                    out.push("#${r.id} [${r.verdict}] ${r.agent} -> ${r.action} on ${r.target} (chain:${nucleus_core.short_hash(r.chain_hash)})\n")
+                    out.push("    ${r.detail}\n")
+                }
+                write_stdout(out)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "undo" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: nucleus undo <audit_id>")
+            return 2u8
+        }
+        let parsed: Option<i64> = try std.num.parse_i64(rest[0u64])
+        let .Some(aid) = parsed else {
+            std.sys.Stdio.eprintln("nucleus undo: audit_id must be an integer")
+            return 2u8
+        }
+        match try nucleus_core.rollback_action(aid, "human") {
+            .Ok(report) => {
+                let line = "ROLLED BACK: ${report}\n"
+                write_stdout(line)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "lockdown" {
+        if rest.is_empty() || (rest[0u64] != "on" && rest[0u64] != "off") {
+            std.sys.Stdio.eprintln("usage: nucleus lockdown <on|off>")
+            return 2u8
+        }
+        let enable = rest[0u64] == "on"
+        match try nucleus_core.set_lockdown(enable, "human") {
+            .Ok(_) => {
+                let msg = if enable {
+                    "GLOBAL PANIC LOCKDOWN ENABLED: All AI writes & memory mutations are now frozen.\n"
+                } else {
+                    "GLOBAL PANIC LOCKDOWN LIFTED: Normal boundary rules resumed.\n"
+                }
+                write_stdout(msg)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "dump-screen" {
+        let tab = if !rest.is_empty() {
+            let parsed_tab: Option<u64> = try std.num.parse_u64(rest[0u64])
+            parsed_tab ?? 0u64
+        } else {
+            0u64
+        }
+        let row_opt = flag_value(rest, "--row")
+        let row_idx = match row_opt {
+            .Some(r) => {
+                let parsed_r: Option<u64> = try std.num.parse_u64(r)
+                parsed_r ?? 0u64
+            }
+            .None => 0u64,
+        }
+        return dump_cockpit_screen(tab, row_idx, is_demo)
+    }
+
+    std.sys.Stdio.eprintln("nucleus: unknown command '${verb}' (run `nucleus --help`)")
+    2u8
+}
+
+/// Checks whether `flag` appears in `args`.
+pub fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads `--flag VALUE` from `args`.
+pub fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}

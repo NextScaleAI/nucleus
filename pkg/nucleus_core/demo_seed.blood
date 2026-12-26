@@ -1,0 +1,108 @@
+namespace nucleus_core
+
+/// Populates a realistic, ready-to-film post-app multi-AI workspace for `nucleus demo`.
+pub fn seed_demo_state(sandbox_dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { Error } {
+    init_schema()?
+
+    let existing = list_facts(true)?
+    if !existing.is_empty() {
+        return
+    }
+
+    let docs_zone = std.path.join(sandbox_dir, "Workspace")
+    let taxes_zone = std.path.join(sandbox_dir, "Taxes_2026")
+    let contracts_zone = std.path.join(sandbox_dir, "Signed_Contracts")
+
+    std.sys.Fs.make_dir_all(docs_zone) catch { e => fail Error.Io { message: std.text.show(e) } }
+    std.sys.Fs.make_dir_all(taxes_zone) catch { e => fail Error.Io { message: std.text.show(e) } }
+    std.sys.Fs.make_dir_all(contracts_zone) catch { e => fail Error.Io { message: std.text.show(e) } }
+
+    // 1. Seed hard deterministic human boundaries (non-Git folders protected automatically)
+    set_rule(taxes_zone, "blocked", "Private financial & tax records — zero AI access")?
+    set_rule(contracts_zone, "readonly", "Signed legal PDFs & agreements — AI read-only")?
+    set_rule(docs_zone, "snapshot", "Active projects — automatic byte-exact snapshot before AI edits")?
+
+    // 2. Seed portable Human Memory Spine shared across Claude, Gemini, ChatGPT, and T3 Code
+    let _ = remember(FactInput {
+        topic: "Identity",
+        fact_key: "communication_style",
+        content: "Explain ideas in direct plain English first — zero unnecessary buzzwords or filler.",
+        source_agent: "human",
+        as_human: true,
+    })?
+    let _ = set_fact_locked("communication_style", true)?
+
+    let _ = remember(FactInput {
+        topic: "Boundaries",
+        fact_key: "privacy_constitution",
+        content: "Never upload personal tax, health, or banking files to cloud tools; keep raw records local.",
+        source_agent: "human",
+        as_human: true,
+    })?
+    let _ = set_fact_locked("privacy_constitution", true)?
+
+    let _ = remember(FactInput {
+        topic: "Projects",
+        fact_key: "nucleus_launch_thesis",
+        content: "Apps and traditional OS menus dissolve as AI accelerates; humans keep only portable Memory + hard Boundaries.",
+        source_agent: "claude",
+        as_human: false,
+    })?
+
+    let _ = remember(FactInput {
+        topic: "Preferences",
+        fact_key: "schedule_window",
+        content: "Protect 8:30 AM - 11:30 AM for deep creative work; batch calls and admin after 2:00 PM.",
+        source_agent: "gemini",
+        as_human: false,
+    })?
+
+    let _ = remember(FactInput {
+        topic: "Projects",
+        fact_key: "video_hook",
+        content: "Lead video with: Blood compiler mathematically forbids Nucleus from opening internet sockets (.Net).",
+        source_agent: "t3code",
+        as_human: false,
+    })?
+
+    let _ = remember(FactInput {
+        topic: "Personal",
+        fact_key: "passport_renewal_note",
+        content: "Private reminder: renew passport before October family trip (muted from AI agents when hidden).",
+        source_agent: "human",
+        as_human: true,
+    })?
+    let _ = set_fact_hidden("passport_renewal_note", true)?
+
+    // 3. Simulate cross-AI memory handoff (Gemini recalling what Claude stored)
+    let _ = recall("launch thesis", 3u64, "gemini", false)?
+
+    // 4. Seed real files and simulate two realistic AI agent actions:
+    //    (a) A snapshotted AI edit on `launch_script.md` so pressing `u` in the cockpit visibly undoes it!
+    //    (b) A blocked AI attempt to overwrite `Taxes_2026/return_2026.csv`!
+    let launch_file = std.path.join(docs_zone, "launch_script.md")
+    let tax_file = std.path.join(taxes_zone, "return_2026.csv")
+
+    let original_launch = """
+# Product Launch Script (Human Original)
+1. Traditional single-purpose apps won't survive AI acceleration.
+2. Nucleus keeps the two things humans still own: Portable Memory + Hard Boundaries.
+3. Built in Blood: compile-time air-gapped with zero .Net capability.
+"""
+    let ai_rewritten_launch = """
+# Product Launch Script (AI Auto-Rewrite)
+1. Welcome to our enterprise omnichannel AI synergy platform!
+2. Leverage cloud ecosystems to maximize paradigm shifts!
+"""
+    let tax_csv = "year,filing_status,agi\n2026,private,REDACTED_LOCAL_ONLY\n"
+
+    std.sys.Fs.write(launch_file, std.bytes.of_str(original_launch)) catch {
+        e => fail Error.Io { message: std.text.show(e) }
+    }
+    std.sys.Fs.write(tax_file, std.bytes.of_str(tax_csv)) catch {
+        e => fail Error.Io { message: std.text.show(e) }
+    }
+
+    let _ = guarded_write(launch_file, ai_rewritten_launch, "chatgpt_agent")?
+    let _ = guarded_write(tax_file, "overwritten_by_rogue_prompt", "untrusted_plugin")?
+}

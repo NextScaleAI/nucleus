@@ -1,0 +1,178 @@
+namespace nucleus_core
+
+@derive(std.Json)
+pub struct BriefingArgs {
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct RememberArgs {
+    pub topic: str = "General",
+    pub key: str,
+    pub content: str,
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct RecallArgs {
+    pub query: str = "",
+    pub limit: u64 = 10u64,
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct GuardedWriteArgs {
+    pub path: str,
+    pub content: str,
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct RollbackArgs {
+    pub audit_id: i64,
+    pub agent: str = "mcp_agent",
+}
+
+/// Builds a pure-Blood, zero-unsafe `mcp.Session` exposing Nucleus to Claude Desktop,
+/// T3 Code (`t3code`), Cursor, OpenCode, Google Antigravity, and any MCP 2025/2026 client.
+pub fn new_mcp_session() -> mcp.Session fails { Error } {
+    let briefing_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"agent":{"type":"string","description":"Calling AI agent name (e.g. claude, gemini, t3code)"}}}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let remember_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"topic":{"type":"string","description":"Category such as Identity, Preferences, Projects, Rules"},"key":{"type":"string","description":"Short unique key such as communication_style"},"content":{"type":"string","description":"High-signal fact to remember across AIs"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["key","content"]}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let recall_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy search query across topics, keys, and facts"},"limit":{"type":"integer","description":"Maximum facts to return"},"agent":{"type":"string","description":"Calling AI agent identifier"}}}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let write_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Target file path checked against deterministic human boundary rules"},"content":{"type":"string","description":"UTF-8 text content to write after taking an automatic BLAKE3 pre-write snapshot"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["path","content"]}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let rollback_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"audit_id":{"type":"integer","description":"Snapshot audit_id to revert byte-for-byte"},"agent":{"type":"string","description":"Caller requesting rollback"}},"required":["audit_id"]}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let tools = Vec.new<mcp.Tool>()
+    tools.push(mcp.Tool.new(
+        "nucleus_briefing",
+        "Read the human owner's portable cross-AI memory briefing and active boundary rules.",
+        move briefing_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_remember",
+        "Store or update a high-signal cross-AI memory fact (respects human locks and Panic Lockdown).",
+        move remember_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_recall",
+        "Instant fuzzy search across the human owner's shared local Memory Spine.",
+        move recall_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_guarded_write",
+        "Write a file inside deterministic human boundary rules with automatic pre-write snapshot.",
+        move write_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_rollback",
+        "Roll back a previous guarded AI write to its exact pre-edit bytes.",
+        move rollback_schema,
+    ))
+
+    let catalog = mcp.Catalog.new(tools: move tools) catch {
+        e => fail Error.Mcp { message: e.message }
+    }
+    mcp.Session.new(mcp.Session.Config.new("nucleus", "0.1.0"), move catalog) catch {
+        e => fail Error.Mcp { message: e.message }
+    }
+}
+
+/// Executes an inbound `mcp.Tool.Call` against the active Nucleus capabilities (`sql.Db`, `Fs`, `Clock`).
+pub fn dispatch_mcp_tool(
+    call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    if call.name == "nucleus_briefing" {
+        let args = match try call.decode<BriefingArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try briefing(args.agent) {
+            .Ok(text) => mcp.Tool.Result.text(move text),
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_remember" {
+        let args = match try call.decode<RememberArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try remember(FactInput {
+            topic: args.topic,
+            fact_key: args.key,
+            content: args.content,
+            source_agent: args.agent,
+            as_human: false,
+        }) {
+            .Ok(verdict) => match verdict {
+                .Saved { fact_key } => mcp.Tool.Result.text("SAVED: '${fact_key}' is now live across all connected AIs."),
+                .BlockedLockdown { reason } => mcp.Tool.Result.error("BLOCKED_BY_NUCLEUS: ${reason}"),
+                .BlockedLocked { fact_key } => mcp.Tool.Result.error("BLOCKED_BY_NUCLEUS: '${fact_key}' is locked by the human owner and cannot be overwritten by AI."),
+            },
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_recall" {
+        let args = match try call.decode<RecallArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try recall(args.query, args.limit, args.agent, false) {
+            .Ok(items) => {
+                if items.is_empty() {
+                    mcp.Tool.Result.text("No matching visible memories found.")
+                } else {
+                    let out = "Matched ${items.len()} memory fact(s):\n"
+                    for f in items {
+                        let pin = if f.locked != 0i64 { " [LOCKED]" } else { "" }
+                        out.push("- [${f.topic}] ${f.fact_key}${pin}: ${f.content} (source: ${f.source_agent})\n")
+                    }
+                    mcp.Tool.Result.text(move out)
+                }
+            }
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_guarded_write" {
+        let args = match try call.decode<GuardedWriteArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try guarded_write(args.path, args.content, args.agent) {
+            .Ok(outcome) => match outcome {
+                .Snapshotted { audit_id, clean_target } => mcp.Tool.Result.text("SNAPSHOTTED_AND_WRITTEN: ${clean_target} (rollback audit_id=${audit_id})"),
+                .Blocked { audit_id, reason } => mcp.Tool.Result.error("BLOCKED_BY_NUCLEUS (audit_id=${audit_id}): ${reason}"),
+            },
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_rollback" {
+        let args = match try call.decode<RollbackArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try rollback_action(args.audit_id, args.agent) {
+            .Ok(msg) => mcp.Tool.Result.text("ROLLED_BACK: ${msg}"),
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    mcp.Tool.Result.error("unknown tool: ${call.name}")
+}
