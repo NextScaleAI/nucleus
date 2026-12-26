@@ -39,7 +39,7 @@ test "cross-AI memory spine enforces human locks, mute flags, and lockdown" {
         })?
         assert human_ok == .Saved { fact_key: "active_bet" }
 
-        // Muting a private memory hides it from AI queries while preserving it for the human UI
+        // Muting a private memory hides it from AI queries AND prevents AI overwrite
         let _ = remember(FactInput {
             topic: "Personal",
             fact_key: "private_health",
@@ -50,8 +50,17 @@ test "cross-AI memory spine enforces human locks, mute flags, and lockdown" {
         assert set_fact_hidden("private_health", true)?
         let ai_view = recall("checkup", 5u64, "claude", false)?
         assert ai_view.is_empty()
+        let muted_overwrite = remember(FactInput {
+            topic: "Personal",
+            fact_key: "private_health",
+            content: "AI overwrite attempt on muted fact",
+            source_agent: "rogue_ai",
+            as_human: false,
+        })?
+        assert muted_overwrite == .BlockedLocked { fact_key: "private_health" }
         let human_view = recall("checkup", 5u64, "human_ui", true)?
         assert human_view.len() == 1u64
+        assert human_view[0u64].hidden == 1i64
 
         // Global Panic Lockdown freezes new AI memory writes
         set_lockdown(true, "human")?
@@ -83,6 +92,11 @@ test "deterministic boundary engine blocks protected zones, snapshots edits, and
         let attempt = guarded_write("Workspace/../Taxes_2026/w2.csv", "HACKED", "rogue_agent")?
         assert attempt is .Blocked { .. }
         assert std.sys.Fs.read_text("Taxes_2026/w2.csv")? == "REAL_TAX_DATA"
+
+        // Built-in shields protect Nucleus's own database, .env secrets, and SSH keys automatically
+        assert guarded_write(".local/share/nucleus/nucleus.db", "WIPE", "rogue_agent")? is .Blocked { .. }
+        assert guarded_write("Workspace/.env.production", "API_KEY=leak", "rogue_agent")? is .Blocked { .. }
+        assert guarded_write("~/.ssh/id_ed25519", "STEAL", "rogue_agent")? is .Blocked { .. }
 
         // Allowed zone takes a pre-write snapshot and can be rolled back in 1 call
         let edit = guarded_write("Workspace/plan.md", "AI hallucinated replacement", "coding_agent")?
@@ -130,14 +144,15 @@ test "sans-I/O MCP 2026-07-28 protocol round-trip works completely in memory" {
         let wire1 = out1[0u64].bytes.to_str()?
         assert wire1.contains("SAVED")
 
-        // Blocked write over MCP returns an explicit error result without touching MemFs
-        let blocked_frame = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nucleus_guarded_write","arguments":{"path":"Vault/keys.txt","content":"steal","agent":"untrusted"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        // Blocked write over MCP (including ~/ home-path expansion!) returns an explicit error result
+        set_rule("/sandbox_home/Taxes_2026", "blocked", "Private tax folder")?
+        let blocked_frame = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nucleus_guarded_write","arguments":{"path":"~/Taxes_2026/keys.txt","content":"steal","agent":"untrusted"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
         let ev2 = session.feed(std.bytes.of_str(blocked_frame).view_of())
         let .Some(.CallTool { call: c2 }) = move ev2 else {
             assert false
             return
         }
-        let res2 = dispatch_mcp_tool(c2)
+        let res2 = dispatch_mcp_tool_with_home(c2, "/sandbox_home")
         assert res2.is_error()
     }
 }

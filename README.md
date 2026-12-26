@@ -140,9 +140,9 @@ Nucleus was built to showcase what makes **Blood** special in a compact, readabl
 - **Workspace Layout**:
   - [`pkg/nucleus_core/`](pkg/nucleus_core/) — Pure-Blood, zero-FFI kernel library (`mcp`, `sql` + `bsqlite`, `fuzzy`, `std.hash.blake3`). Importable in other Blood projects via:
     ```sh
-    blood pkg add github:NextScaleAI/nucleus@v0.1.0 --path pkg/nucleus_core
+    blood pkg add github:NextScaleAI/nucleus@v0.2.1 --path pkg/nucleus_core
     ```
-  - [`app/`](app/) — Native Metal GPU desktop app (`pkg/ui` + `ui.kit` in [`app/desktop_gui.blood`](app/desktop_gui.blood)), retained-frame Terminal UI (`pkg/tui` in [`app/cockpit_tui.blood`](app/cockpit_tui.blood)), `mcp.stdio` server, and CLI.
+  - [`app/`](app/) — Native Metal GPU desktop app (`pkg/ui` + embedded Retina Orbital logo in [`app/desktop_gui.blood`](app/desktop_gui.blood) and [`app/brand_logo.blood`](app/brand_logo.blood)), retained-frame Terminal UI (`pkg/tui` in [`app/cockpit_tui.blood`](app/cockpit_tui.blood)), `mcp.stdio` server, and CLI.
 - **100% In-Memory & Headless GPU-Free Testing (`needs` / `provide`)**:
   Run `blood test`—every test swaps live disk/SQLite/TTY/GPU window layers for `sql.sqlite.Memory`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, sans-I/O `mcp.Session.feed`, `tui.TestApp`, and `ui.Scene` + `ui.FakeShell` (`step_outline_with`) + `std.Tape` property-based fuzzing!
 

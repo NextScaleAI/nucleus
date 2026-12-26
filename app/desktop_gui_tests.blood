@@ -1,48 +1,83 @@
 namespace nucleus
 
-test "headless GPU-free desktop GUI renders all 3 tabs, saves memories, rolls back AI edits, and toggles lockdown" {
+test "headless GPU-free desktop GUI renders all 3 tabs, edits memories, auto-syncs external AI writes, rolls back edits, and toggles lockdown" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
         nucleus_core.seed_demo_state("gui_demo")?
 
         let state = load_desktop_state(true)?
         let scene = ui.Scene.new<DesktopMsg>(1120.0f32, 720.0f32)
         let shell = ui.FakeShell {}
+        let cmds = ui.Cmds.new<DesktopMsg>()
+
+        // Verify the embedded Retina Orbital Kernel + Gradient NUCLEUS PNG decodes cleanly in pure Blood
+        let decoded_logo = decode_embedded_brand_logo()
+        assert decoded_logo.is_some()
+        if decoded_logo is .Some(im) {
+            assert im.w == 352u32 && im.h == 82u32
+        }
 
         // 1. Render Tab 1 (Memory Spine) + open "+ Add Memory" form and save a new memory visually
         let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
-        apply_desktop_msg(mut state, .ToggleNewFactForm)
+        apply_desktop_msg(mut state, .ToggleNewFactForm, mut cmds)
         assert state.show_new_fact
         state.new_topic_field.set("Identity")
         state.new_key_field.set("gui_created_rule")
         state.new_content_field.set("Added straight from the native desktop GUI without Terminal")
-        apply_desktop_msg(mut state, .SaveNewFact)
+        apply_desktop_msg(mut state, .SaveNewFact, mut cmds)
         assert !state.show_new_fact
         let found = nucleus_core.recall("native desktop GUI", 5u64, "human_ui", true)?
         assert found.len() == 1u64
         assert found[0u64].locked == 1i64
 
-        // 2. Switch to Tab 2 (AI Flight Log & 1-ms Undo), select the snapshotted launch_script.md edit, and click Undo!
-        apply_desktop_msg(mut state, .PickTab { tab: 1u64 })
+        // 2. Test 1-click Edit on an existing memory
+        apply_desktop_msg(mut state, .EditSelectedFact, mut cmds)
+        assert state.show_new_fact && state.editing_existing_fact
+        state.new_content_field.set("Updated directly via the visual Edit button")
+        apply_desktop_msg(mut state, .SaveNewFact, mut cmds)
+        assert !state.show_new_fact && !state.editing_existing_fact
+
+        // 3. Simulate an external AI (Claude over MCP) saving a new memory while Nucleus.app is open,
+        //    and verify AutoSyncTick detects the new audit_id and refreshes DesktopState automatically!
+        let _ = nucleus_core.remember(nucleus_core.FactInput {
+            topic: "Projects",
+            fact_key: "external_mcp_sync_test",
+            content: "Written by external MCP agent while GUI window is open",
+            source_agent: "claude",
+            as_human: false,
+        })?
+        apply_desktop_msg(mut state, .AutoSyncTick, mut cmds)
+        let synced = nucleus_core.recall("external_mcp_sync_test", 5u64, "human_ui", true)?
+        assert synced.len() == 1u64
+        let saw_in_gui = false
+        for f in state.facts {
+            if f.fact_key == "external_mcp_sync_test" {
+                saw_in_gui = true
+            }
+        }
+        assert saw_in_gui
+
+        // 4. Switch to Tab 2 (AI Flight Log & 1-ms Undo), select the snapshotted launch_script.md edit, and click Undo!
+        apply_desktop_msg(mut state, .PickTab { tab: 1u64 }, mut cmds)
         assert state.active_tab == 1u64
         for i in 0u64..state.audits.len() {
             if state.audits[i].verdict == "SNAPSHOTTED" {
-                apply_desktop_msg(mut state, .SelectAudit { idx: i })
+                apply_desktop_msg(mut state, .SelectAudit { idx: i }, mut cmds)
             }
         }
         let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
-        apply_desktop_msg(mut state, .UndoSelectedAudit)
+        apply_desktop_msg(mut state, .UndoSelectedAudit, mut cmds)
         let restored = std.sys.Fs.read_text("gui_demo/Workspace/launch_script.md")?
         assert restored.contains("Human Original")
 
-        // 3. Switch to Tab 3 (Folder Shield), add a ~/Taxes_2026 rule visually, and toggle Freeze All AIs
-        apply_desktop_msg(mut state, .PickTab { tab: 2u64 })
+        // 5. Switch to Tab 3 (Folder Shield), add a ~/Taxes_2026 rule visually, and toggle Freeze All AIs
+        apply_desktop_msg(mut state, .PickTab { tab: 2u64 }, mut cmds)
         state.home_dir = "/sandbox_home"
         state.rule_folder_field.set("~/Taxes_2026")
-        apply_desktop_msg(mut state, .SaveNewRule)
+        apply_desktop_msg(mut state, .SaveNewRule, mut cmds)
         let (tax_policy, _) = nucleus_core.evaluate_path("/sandbox_home/Taxes_2026/return.pdf")?
         assert tax_policy == "blocked"
 
-        apply_desktop_msg(mut state, .ToggleLockdown)
+        apply_desktop_msg(mut state, .ToggleLockdown, mut cmds)
         assert state.stats.lockdown
         let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
         assert nucleus_core.verify_audit_chain()?

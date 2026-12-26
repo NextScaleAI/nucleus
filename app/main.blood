@@ -9,7 +9,13 @@ pub fn main() -> u8 {
         terminal.TermWakeCtlSys,
         ui.WindowHost,
     } {
-        let args = std.os.args()
+        let raw_args = std.os.args()
+        let args = Vec.new<str>()
+        for a in raw_args {
+            if !a.starts_with("-psn_") {
+                args.push(a.clone())
+            }
+        }
 
         if !args.is_empty() && (args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help") {
             print_help()
@@ -17,7 +23,7 @@ pub fn main() -> u8 {
         }
 
         if !args.is_empty() && (args[0u64] == "--version" || args[0u64] == "-V" || args[0u64] == "version") {
-            write_stdout("nucleus 0.1.0 (Blood 0.0.23, compile-time air-gapped: no .Net, no .Process)\n")
+            write_stdout("nucleus 0.2.0 (Blood 0.0.23, compile-time air-gapped: no .Net, no .Process)\n")
             return 0u8
         }
 
@@ -42,7 +48,7 @@ pub fn main() -> u8 {
         ensure_db_parent(db_path)
 
         let rc: Option<u8> = try {
-            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000u64 }) } {
                 nucleus_core.init_schema()?
                 if is_demo {
                     nucleus_core.seed_demo_state(sandbox_dir)?

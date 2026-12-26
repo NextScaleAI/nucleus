@@ -79,26 +79,38 @@ priv fn compute_chain_link(
 }
 
 /// Appends a new event to the BLAKE3 hash-chained AI Flight Log and returns its `audit_id`.
+/// Acquires an immediate SQLite WAL write transaction (`sql.tx_write`) upfront so concurrent
+/// multi-AI writes serialize cleanly without ever forking the BLAKE3 hash chain.
 pub fn append_audit(
     spec: AuditSpec,
 ) -> i64 needs { sql.Db, std.sys.Clock } fails { Error } {
-    let prev = sql"SELECT chain_hash FROM audit_log ORDER BY id DESC LIMIT 1".scalar_opt<str>() catch {
-        e => fail Error.Sql { message: std.text.show(e) }
-    }
-    let prev_hash = prev ?? "GENESIS"
     let created_at = now_rfc3339()
     let agent = spec.agent.clone()
     let action = spec.action.clone()
     let target = spec.target.clone()
     let verdict = spec.verdict.clone()
     let detail = spec.detail.clone()
-    let chain_hash = compute_chain_link(prev_hash, created_at, spec)
 
-    let inserted = sql"""
-        INSERT INTO audit_log (created_at, agent, action, target, verdict, detail, prev_hash, chain_hash)
-        VALUES ($created_at, $agent, $action, $target, $verdict, $detail, $prev_hash, $chain_hash)
-        RETURNING id
-    """.returning_one<IdRow>() catch {
+    let inserted = sql.tx_write { mut tx =>
+        let prev = tx.scalar_opt<str>(sql"SELECT chain_hash FROM audit_log ORDER BY id DESC LIMIT 1")?
+        let prev_hash = prev ?? "GENESIS"
+        let chain_hash = compute_chain_link(
+            prev_hash,
+            created_at,
+            AuditSpec {
+                agent: agent.clone(),
+                action: action.clone(),
+                target: target.clone(),
+                verdict: verdict.clone(),
+                detail: detail.clone(),
+            },
+        )
+        tx.returning_one<IdRow>(sql"""
+            INSERT INTO audit_log (created_at, agent, action, target, verdict, detail, prev_hash, chain_hash)
+            VALUES ($created_at, $agent, $action, $target, $verdict, $detail, $prev_hash, $chain_hash)
+            RETURNING id
+        """)?
+    } catch {
         e => fail Error.Sql { message: std.text.show(e) }
     }
     inserted.id
@@ -189,6 +201,47 @@ pub fn list_rules() -> Vec<Rule> needs { sql.Db } fails { Error } {
     }
 }
 
+priv fn is_sensitive_builtin_path(clean: str) -> Option<str> {
+    if clean == "~" || clean.starts_with("~/") {
+        return .Some("Unexpanded '~' home path is blocked; resolve home directory first")
+    }
+    if clean == "nucleus.db"
+        || clean.ends_with("/nucleus.db")
+        || clean == "nucleus_demo.db"
+        || clean.ends_with("/nucleus_demo.db")
+        || clean.ends_with(".db-wal")
+        || clean.ends_with(".db-shm")
+        || clean.ends_with(".db-journal")
+        || clean.contains("/.local/share/nucleus/")
+        || clean.starts_with(".local/share/nucleus/")
+    {
+        return .Some("Built-in Nucleus self-protection shield (vault database files cannot be modified by AI)")
+    }
+    if clean.ends_with(".pem")
+        || clean.ends_with(".key")
+        || clean.ends_with(".p12")
+        || clean.ends_with(".pfx")
+        || clean.ends_with(".kdbx")
+        || clean == "id_rsa"
+        || clean.ends_with("/id_rsa")
+        || clean == "id_ed25519"
+        || clean.ends_with("/id_ed25519")
+        || clean.contains("/.ssh/")
+        || clean.starts_with(".ssh/")
+        || clean.contains("/.gnupg/")
+        || clean.starts_with(".gnupg/")
+        || clean.contains("/.aws/")
+        || clean.starts_with(".aws/")
+        || clean == ".env"
+        || clean.ends_with("/.env")
+        || clean.starts_with(".env.")
+        || clean.contains("/.env.")
+    {
+        return .Some("Built-in credential, keyfile & secret shield (.pem/.key/.ssh/.aws/.gnupg/.env)")
+    }
+    .None
+}
+
 /// Evaluates a candidate path against Global Panic Lockdown, sensitive filename patterns,
 /// and the most specific matching boundary zone rule.
 pub fn evaluate_path(target_path: str) -> (str, str) needs { sql.Db } fails { Error } {
@@ -199,8 +252,8 @@ pub fn evaluate_path(target_path: str) -> (str, str) needs { sql.Db } fails { Er
     if clean == ".." || clean.starts_with("../") {
         return ("blocked", "Relative parent traversal outside workspace is forbidden")
     }
-    if clean.ends_with(".pem") || clean.ends_with(".key") || clean.contains("/.ssh/") || clean.starts_with(".ssh/") {
-        return ("blocked", "Built-in credential & keyfile shield (.pem/.key/.ssh)")
+    if is_sensitive_builtin_path(clean) is .Some(shield_reason) {
+        return ("blocked", shield_reason)
     }
 
     let rules = list_rules()?
@@ -363,6 +416,13 @@ pub fn list_audit(limit: u64) -> Vec<AuditEntry> needs { sql.Db } fails { Error 
 /// Looks up the stored before/after byte snapshot for a given audit entry ID.
 pub fn get_snapshot(audit_id: i64) -> Option<Snapshot> needs { sql.Db } fails { Error } {
     sql"SELECT audit_id, path, existed_before, before_text, after_text, before_hash, after_hash, rolled_back FROM snapshots WHERE audit_id = $audit_id".query_opt<Snapshot>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Returns the latest `audit_log.id` (`0` when empty) for fast live UI change detection.
+pub fn latest_audit_id() -> i64 needs { sql.Db } fails { Error } {
+    sql"SELECT COALESCE(MAX(id), 0) FROM audit_log".scalar<i64>() catch {
         e => fail Error.Sql { message: std.text.show(e) }
     }
 }

@@ -324,7 +324,7 @@ pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
     let row_sel_bg = tui.Color.rgb(34u8, 52u8, 78u8)
 
     let mode_tag = if s.is_demo { "DEMO SANDBOX" } else { "LIVE VAULT" }
-    let left_header = "NUCLEUS v0.1.0 [${mode_tag}]  |  AIR-GAPPED BLOOD KERNEL (NO .NET / NO .PROCESS)"
+    let left_header = "NUCLEUS v0.2.0 [${mode_tag}]  |  AIR-GAPPED BLOOD KERNEL (NO .NET / NO .PROCESS)"
     let chain_badge = if s.stats.chain_valid { "BLAKE3 CHAIN OK" } else { "CHAIN TAMPERED!" }
     let right_header = if s.stats.lockdown {
         "PANIC LOCKDOWN ON  |  ${chain_badge}"

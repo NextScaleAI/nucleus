@@ -37,11 +37,12 @@ pub fn ensure_db_parent(db_path: str) needs { std.sys.Fs, std.sys.Stdio } {
 
 /// Runs the pure-Blood MCP stdio server for Claude Desktop, T3 Code (`t3code`),
 /// Cursor, OpenCode, and Google Antigravity.
-pub fn run_mcp_server() -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_mcp_server() -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if (try nucleus_core.init_schema()) is .Err(err) {
         std.sys.Stdio.eprintln("nucleus serve: ${nucleus_core.format_error(err)}")
         return 1u8
     }
+    let home_dir = std.sys.Env.var("HOME") ?? ""
     let session = match try nucleus_core.new_mcp_session() {
         .Ok(s) => s,
         .Err(err) => {
@@ -62,7 +63,7 @@ pub fn run_mcp_server() -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys
         }
         match move ev {
             .CallTool { call } => {
-                let res = nucleus_core.dispatch_mcp_tool(call)
+                let res = nucleus_core.dispatch_mcp_tool_with_home(call, home_dir)
                 let _ = session.reply_tool(call.id, move res)
             }
             _ => ()
@@ -105,7 +106,7 @@ Or register directly from your terminal:
 /// Prints plain-English CLI help for both everyday non-coders and developers.
 pub fn print_help() needs { std.sys.Stdio } {
     let help = """
-NUCLEUS v0.1.0 — Your Air-Gapped Personal AI Kernel (Built in Blood)
+NUCLEUS v0.2.0 — Your Air-Gapped Personal AI Kernel (Built in Blood)
   Portable Memory Across Every AI  +  Deterministic Boundaries & 1-ms Undo
   Compile-time guaranteed: NO .Net (internet) and NO .Process (shell execution).
 
@@ -174,11 +175,12 @@ pub fn run_cli_verb(
     verb: str,
     rest: Vec<str>,
     is_demo: bool,
-) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if (try nucleus_core.init_schema()) is .Err(err) {
         std.sys.Stdio.eprintln("nucleus: ${nucleus_core.format_error(err)}")
         return 1u8
     }
+    let home_dir = std.sys.Env.var("HOME") ?? ""
 
     if verb == "status" {
         let st = match try nucleus_core.kernel_stats() {
@@ -287,7 +289,7 @@ NUCLEUS KERNEL STATUS
             std.sys.Stdio.eprintln("usage: nucleus ${verb} <folder> [--note TEXT]")
             return 2u8
         }
-        let folder = rest[0u64].clone()
+        let folder = nucleus_core.expand_home_path(rest[0u64], home_dir)
         let policy = if verb == "block" { "blocked" } else { "snapshot" }
         let default_note = if verb == "block" {
             "Blocked by human owner — zero AI access"
@@ -313,7 +315,7 @@ NUCLEUS KERNEL STATUS
             std.sys.Stdio.eprintln("usage: nucleus simulate-write <path> <text> [--agent NAME]")
             return 2u8
         }
-        let target = rest[0u64].clone()
+        let target = nucleus_core.expand_home_path(rest[0u64], home_dir)
         let body = rest[1u64].clone()
         let agent = flag_value(rest, "--agent") ?? "ai_agent"
         match try nucleus_core.guarded_write(target, body, agent) {

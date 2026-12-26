@@ -19,6 +19,8 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$ROOT/nucleus" "$APP_BUNDLE/Contents/MacOS/Nucleus"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Nucleus"
+[ -f "$ROOT/docs/assets/logo-dark.png" ] && cp "$ROOT/docs/assets/logo-dark.png" "$APP_BUNDLE/Contents/Resources/logo-dark.png"
+[ -f "$ROOT/docs/assets/icon.png" ] && cp "$ROOT/docs/assets/icon.png" "$APP_BUNDLE/Contents/Resources/icon.png"
 
 # Build Apple Retina AppIcon.icns from docs/assets/icon.png when sips & iconutil are present
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [ -f "$ROOT/docs/assets/icon.png" ]; then
@@ -56,9 +58,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>

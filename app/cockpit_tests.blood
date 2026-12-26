@@ -9,7 +9,7 @@ test "headless cockpit renders all 3 tabs, locks memory, rolls back AI edit, and
 
         // 1. Tab 1 renders Memory Spine with cross-AI facts
         let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
-        assert app.contains("NUCLEUS v0.1.0")
+        assert app.contains("NUCLEUS v0.2.0")
         assert app.contains("Portable Memory Spine")
         assert app.contains("communication_style")
 

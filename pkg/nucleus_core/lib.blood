@@ -103,6 +103,25 @@ pub fn clean_path(raw: str) -> str {
     }
 }
 
+/// Expands a leading `~` or `~/...` against `home_dir` when `home_dir` is non-empty,
+/// ensuring GUI, CLI, and MCP paths resolve identically to shell-expanded paths.
+pub fn expand_home_path(raw: str, home_dir: str) -> str {
+    let trimmed = raw.trim()
+    let clean_home = home_dir.trim()
+    if clean_home.is_empty() {
+        return trimmed
+    }
+    if trimmed == "~" {
+        return clean_home
+    }
+    if trimmed.starts_with("~/") {
+        let suffix = ""
+        suffix.push(trimmed[2u64..trimmed.len()])
+        return std.path.join(clean_home, suffix)
+    }
+    trimmed
+}
+
 /// Checks whether `target_path` falls inside `zone_prefix` on a clean path-segment boundary.
 pub fn path_in_zone(target_path: str, zone_prefix: str) -> bool {
     let target = clean_path(target_path)

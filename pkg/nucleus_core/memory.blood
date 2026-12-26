@@ -94,13 +94,18 @@ pub fn remember(
     }
 
     if existing is .Some(prev) {
-        if !as_human && prev.locked != 0i64 {
+        if !as_human && (prev.locked != 0i64 || prev.hidden != 0i64) {
+            let why = if prev.locked != 0i64 {
+                "AI attempted to overwrite a human-locked memory"
+            } else {
+                "AI attempted to overwrite a human-muted private memory"
+            }
             let _ = append_audit(AuditSpec {
                 agent: clean_agent,
                 action: "remember",
                 target: "memory://$clean_key",
                 verdict: "BLOCKED",
-                detail: "AI attempted to overwrite a human-locked memory",
+                detail: why,
             })?
             return .BlockedLocked { fact_key: clean_key }
         }
@@ -115,10 +120,18 @@ pub fn remember(
     } else {
         0i64
     }
+    let hidden_val: i64 = if as_human {
+        match existing {
+            .Some(prev) => prev.hidden,
+            .None => 0i64,
+        }
+    } else {
+        0i64
+    }
 
     let _ = sql"""
         INSERT INTO facts (topic, fact_key, content, source_agent, locked, hidden, recall_count, updated_at)
-        VALUES ($clean_topic, $clean_key, $clean_content, $clean_agent, $lock_val, 0, 0, $stamp)
+        VALUES ($clean_topic, $clean_key, $clean_content, $clean_agent, $lock_val, $hidden_val, 0, $stamp)
         ON CONFLICT(fact_key) DO UPDATE SET
             topic = excluded.topic,
             content = excluded.content,

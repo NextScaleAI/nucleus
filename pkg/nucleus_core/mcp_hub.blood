@@ -86,7 +86,7 @@ pub fn new_mcp_session() -> mcp.Session fails { Error } {
     let catalog = mcp.Catalog.new(tools: move tools) catch {
         e => fail Error.Mcp { message: e.message }
     }
-    mcp.Session.new(mcp.Session.Config.new("nucleus", "0.1.0"), move catalog) catch {
+    mcp.Session.new(mcp.Session.Config.new("nucleus", "0.2.0"), move catalog) catch {
         e => fail Error.Mcp { message: e.message }
     }
 }
@@ -94,6 +94,14 @@ pub fn new_mcp_session() -> mcp.Session fails { Error } {
 /// Executes an inbound `mcp.Tool.Call` against the active Nucleus capabilities (`sql.Db`, `Fs`, `Clock`).
 pub fn dispatch_mcp_tool(
     call: mcp.Tool.Call,
+) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    dispatch_mcp_tool_with_home(call, "")
+}
+
+/// Executes an inbound `mcp.Tool.Call`, expanding leading `~` or `~/...` file paths against `home_dir`.
+pub fn dispatch_mcp_tool_with_home(
+    call: mcp.Tool.Call,
+    home_dir: str,
 ) -> mcp.Tool.Result needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     if call.name == "nucleus_briefing" {
         let args = match try call.decode<BriefingArgs>() {
@@ -154,7 +162,8 @@ pub fn dispatch_mcp_tool(
             .Ok(a) => a,
             .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
         }
-        return match try guarded_write(args.path, args.content, args.agent) {
+        let resolved_path = expand_home_path(args.path, home_dir)
+        return match try guarded_write(resolved_path, args.content, args.agent) {
             .Ok(outcome) => match outcome {
                 .Snapshotted { audit_id, clean_target } => mcp.Tool.Result.text("SNAPSHOTTED_AND_WRITTEN: ${clean_target} (rollback audit_id=${audit_id})"),
                 .Blocked { audit_id, reason } => mcp.Tool.Result.error("BLOCKED_BY_NUCLEUS (audit_id=${audit_id}): ${reason}"),
