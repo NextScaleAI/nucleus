@@ -1,5 +1,7 @@
 .blood/
 /nucleus
+/dist/
+*.app/
 *.db
 *.db-shm
 *.db-wal

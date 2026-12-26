@@ -10,7 +10,7 @@
 
 **The Air-Gapped Personal Human Kernel for the Post-App AI Era — Built in [Blood](https://github.com/anomalyco/blood)**
 
-*Portable Memory Across Every AI · Deterministic Non-Git Boundaries & 1-ms Undo · Mathematically Zero Internet (`.Net` Absent at Compile Time)*
+*Native Metal GPU Desktop App (`Nucleus.app`) · Portable Memory Across Unlimited AIs · Deterministic Non-Git Boundaries & 1-ms Undo · Mathematically Zero Internet (`.Net` Absent at Compile Time)*
 
 </div>
 
@@ -22,13 +22,12 @@ As AI accelerates, traditional single-purpose apps—and eventually traditional 
 
 Instead, **only two things still belong strictly to the human**:
 
-1. **Who I Am (Portable Memory Spine)** — Frontier AI models leapfrog each other every few weeks. Your personal context, preferences, active goals, and rules shouldn't be trapped inside one company's cloud. Nucleus gives **Claude, ChatGPT/MCP clients, Gemini, Cursor, OpenCode, Antigravity, and T3 Code** one instant (`<0.2ms`) local memory spine that *you* inspect, lock, or mute.
+1. **Who I Am (Portable Memory Spine)** — Frontier AI models leapfrog each other every few weeks. Your personal context, preferences, active goals, and rules shouldn't be trapped inside one company's cloud. Nucleus gives **Claude, ChatGPT/Codex, Gemini, Grok/MCP workflows, Cursor, OpenCode, Antigravity, and T3 Code** one instant (`<0.2ms`) local memory spine that *you* inspect, lock, or mute with a click.
 2. **What You May Touch (Hard Boundaries & 1-ms Byte Undo)** — You cannot use a probabilistic LLM to guard another LLM, and 99% of everyday human files (`Taxes/`, `Documents/`, contracts, writing) do **not** live inside Git repositories. Nucleus enforces deterministic folder boundaries, takes automatic **BLAKE3 byte-exact pre-write snapshots** before any permitted AI edit, chains every action into a **tamper-evident audit log**, and rolls back any AI mistake in **1 millisecond**.
 
 > [!IMPORTANT]
-> **Not "trust our privacy policy" — proved by the Blood compiler.**
-> Look at [`pkg/nucleus_core/package.blood`](pkg/nucleus_core/package.blood) and [`app/package.blood`](app/package.blood):
-> `caps: [.Clock, .Env, .Fs, .Stdio]` — **`.Net` (internet sockets) and `.Process` (spawning shell commands) are omitted.** The Blood compiler mathematically refuses to compile Nucleus or any dependency if it ever attempts to phone home or execute a shell command.
+> **Native Desktop App with Zero Electron, Zero Localhost Server, and Zero `.Net`!**
+> Because Nucleus's point-and-click desktop window is rendered directly on the GPU via Blood's native `pkg/ui` (instead of a local web server or browser wrapper), [`pkg/nucleus_core/package.blood`](pkg/nucleus_core/package.blood) and [`app/package.blood`](app/package.blood) keep `caps: [.Clock, .Env, .Fs, .Stdio]` — **`.Net` (internet sockets) and `.Process` (spawning shell commands) remain completely omitted.** The Blood compiler mathematically refuses to compile Nucleus or any dependency if it ever attempts to open a network socket or execute a shell command.
 
 ---
 
@@ -36,17 +35,18 @@ Instead, **only two things still belong strictly to the human**:
 
 | Capability | Coding Harnesses (e.g. T3 Code) | **Nucleus (Built in Blood)** |
 |---|---|---|
-| **Primary Audience** | Developers orchestrating coding CLIs in Git repos | **Every human** (works across non-Git life folders *and* coding tools) |
+| **Primary Audience** | Developers orchestrating coding CLIs in Git repos | **Every human** (point-and-click `Nucleus.app`, works across non-Git life folders *and* coding tools) |
+| **Human Interface** | Web / Electron developer IDE | **Native GPU Desktop Window (`Nucleus.app`) + optional Terminal UI (`nucleus tui`)** |
 | **Safety Mechanism** | Git worktrees & GitHub Pull Requests | **Deterministic folder walls + automatic pre-write byte snapshots + 1-ms undo (no Git needed)** |
 | **Cross-AI Memory** | Intentionally minimal / external plugins | **Curated, human-locked Memory Spine (`Lock`, `Mute`, fuzzy search, Turn-1 briefing)** |
 | **Network Isolation** | Networked local/remote web server | **Compile-time air-gapped by Blood (`NO .Net`, `NO .Process`)** |
-| **Works Together?** | Host (`Settings -> Tools -> Add MCP`) | **Plugs directly into T3 Code, Claude Desktop, Cursor, OpenCode & Antigravity!** |
+| **Works Together?** | Host (`Settings -> Tools -> Add MCP`) | **Plugs directly into T3 Code, Claude, Codex, Cursor, OpenCode & Antigravity!** |
 
 ---
 
-## Quick Start (macOS & Linux)
+## Quick Start — Native Desktop App (No Terminal Required After Install!)
 
-### 1. Install Blood (`v0.0.23`) & Build Nucleus
+### 1. Build `Nucleus.app` (macOS Apple Silicon) & Native Binary
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
@@ -56,34 +56,35 @@ git clone https://github.com/NextScaleAI/nucleus.git
 cd nucleus
 blood pkg fetch
 blood build nucleus.main -o ./nucleus
+
+# Package standalone clickable macOS app bundle (dist/Nucleus.app) with Retina icon:
+sh scripts/build_macos_app.sh
+cp -R dist/Nucleus.app ~/Applications/
 ```
 
-### 2. Launch the Interactive Demo Cockpit (Zero Setup!)
+Double-click **`Nucleus.app`** in Finder, Spotlight, or your Dock—no Terminal window ever opens!
 
-On macOS, simply double-click **`Launch Nucleus Demo.command`** in Finder, or run:
+### 2. What You Can Do Visually in `Nucleus.app`
 
-```sh
-./nucleus demo --reset
-```
+- **Tab 1 — Memory Spine (Who I Am)**:
+  - Instant fuzzy search across everything your AIs know about you.
+  - Click **`+ Add Memory`** to save a new rule or preference once—shared live across every connected AI.
+  - Toggle **Human Lock** (blocks every AI from overwriting or deleting that rule) or **Mute From All AIs** (hides a private memory without deleting it).
+- **Tab 2 — AI Flight Log & 1-ms Undo**:
+  - Click any event in the tamper-evident BLAKE3 timeline to inspect the exact `-` / `+` before-and-after diff.
+  - Click **`Undo AI Edit Now (< 1 ms)`** to restore an AI-edited file byte-for-byte.
+- **Tab 3 — Folder Shield & Rules**:
+  - Type any folder or file path (like `~/Taxes_2026` or `~/Documents`), pick **`Block AI Cold`**, **`Auto-Snapshot`**, or **`Read-Only`**, and click **`Add Folder Rule`**.
+- **Top Bar — `Freeze All AIs` Panic Switch**:
+  - One click freezes every connected AI into read-only mode immediately.
 
-### Cockpit Keyboard Controls (No Coding Required)
-
-| Key | Action |
-|---|---|
-| `1` / `2` / `3` or `Tab` | Switch between **Memory Spine**, **AI Flight Log & Undo**, and **Boundaries & Kill-Switch** |
-| `↑` / `↓` (or `j` / `k`) | Browse memories, AI audit events, or protected folder rules |
-| `/` | Instant Smith-Waterman fuzzy search across all memories |
-| `l` | **Lock / Unlock** a memory so no AI agent can ever overwrite it |
-| `h` | **Mute / Unmute** a private memory from AI visibility without deleting it |
-| `u` | **1-ms Byte Rollback** — restore the selected AI-edited file to its exact pre-AI bytes |
-| `x` | **Global Panic Lockdown** — immediately freeze all AI writes and memory mutations |
-| `q` | Quit Cockpit |
+*(Want to explore a pre-loaded sandbox first? Run `./nucleus demo --reset` or double-click `Launch Nucleus Demo.command` to open the Native Desktop App in Demo Sandbox mode.)*
 
 ---
 
-## Plug Nucleus Into All Your AIs (`MCP 2025-11-25` & `2026-07-28`)
+## Plug Nucleus Into Unlimited AIs (`MCP 2025-11-25` & `2026-07-28`)
 
-Run `./nucleus mcp-config --bin "$(pwd)/nucleus"` or paste this into **T3 Code** (`Settings → Tools`), **Claude Desktop**, **Cursor** (`~/.cursor/mcp.json`), **OpenCode**, or **Google Antigravity**:
+Nucleus puts **zero limit** on how many AI tools connect at the same time (local SQLite WAL concurrency). Run `./nucleus mcp-config --bin "$HOME/.local/bin/nucleus"` or add:
 
 ```json
 {
@@ -96,6 +97,13 @@ Run `./nucleus mcp-config --bin "$(pwd)/nucleus"` or paste this into **T3 Code**
 }
 ```
 
+Or register in one line with Claude Code and OpenAI Codex / ChatGPT:
+
+```sh
+claude mcp add -s user nucleus -- "$HOME/.local/bin/nucleus" serve
+codex mcp add nucleus -- "$HOME/.local/bin/nucleus" serve
+```
+
 Connected AIs immediately gain 5 deterministic tools:
 - `nucleus_briefing` — Turn-1 summary of your portable identity, preferences, goals, and active boundary rules.
 - `nucleus_remember` — Save a high-signal memory shared across all AIs (respecting human locks & lockdown).
@@ -105,10 +113,14 @@ Connected AIs immediately gain 5 deterministic tools:
 
 ---
 
-## Plain-English CLI Commands
+## Optional Terminal UI (`nucleus tui`) & CLI Commands
+
+Prefer SSH or a keyboard-driven terminal dashboard? Nucleus includes both its Native GPU Desktop App and a built-in Terminal UI (`./nucleus tui`):
 
 ```sh
-./nucleus                                         # Open your live Human Cockpit
+./nucleus                                         # Open the Native GPU Desktop App window
+./nucleus demo --reset                            # Open the Native Desktop App in Demo Sandbox mode
+./nucleus tui                                     # Open the interactive Terminal UI (for SSH / headless)
 ./nucleus status                                  # Check kernel health & verify BLAKE3 audit chain
 ./nucleus remember style "Plain English first" --topic Identity --lock
 ./nucleus recall "English"                        # Fuzzy-search your Memory Spine
@@ -130,17 +142,17 @@ Nucleus was built to showcase what makes **Blood** special in a compact, readabl
     ```sh
     blood pkg add github:NextScaleAI/nucleus@v0.1.0 --path pkg/nucleus_core
     ```
-  - [`app/`](app/) — Retained-frame whole-cell TUI (`pkg/tui` + `tui.kit`), `mcp.stdio` server, and CLI.
-- **100% In-Memory Capability Testing (`needs` / `provide`)**:
-  Run `blood test`—every test swaps live disk/SQLite/TTY layers for `sql.sqlite.Memory`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, sans-I/O `mcp.Session.feed`, `tui.TestApp`, and `std.Tape` property-based fuzzing!
+  - [`app/`](app/) — Native Metal GPU desktop app (`pkg/ui` + `ui.kit` in [`app/desktop_gui.blood`](app/desktop_gui.blood)), retained-frame Terminal UI (`pkg/tui` in [`app/cockpit_tui.blood`](app/cockpit_tui.blood)), `mcp.stdio` server, and CLI.
+- **100% In-Memory & Headless GPU-Free Testing (`needs` / `provide`)**:
+  Run `blood test`—every test swaps live disk/SQLite/TTY/GPU window layers for `sql.sqlite.Memory`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, sans-I/O `mcp.Session.feed`, `tui.TestApp`, and `ui.Scene` + `ui.FakeShell` (`step_outline_with`) + `std.Tape` property-based fuzzing!
 
 ```sh
-blood test                # Run all capability, MCP protocol, property & headless TUI tests
+blood test                # Run all capability, MCP, property, TUI & headless Desktop GUI tests
 blood check --all-errors  # Verify types, ownership, and compile-time capability walls
 blood lint                # Run Blood lexicon and safety lints
 ```
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for 3 starter challenges to hack on Blood today, and [`docs/VIDEO_SCRIPT.md`](docs/VIDEO_SCRIPT.md) for the 60-second product walkthrough script.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for starter challenges to hack on Blood today, and [`docs/VIDEO_SCRIPT.md`](docs/VIDEO_SCRIPT.md) for the product walkthrough script.
 
 ## License
 

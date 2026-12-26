@@ -1,0 +1,1022 @@
+namespace nucleus
+
+/// Messages emitted by point-and-click controls in the Native GPU Desktop App.
+pub enum DesktopMsg {
+    PickTab { tab: u64 }
+    SelectFact { idx: u64 }
+    SelectAudit { idx: u64 }
+    SelectRule { idx: u64 }
+    SearchEdited { change: ui.FieldChange }
+    ClearSearch
+    ToggleNewFactForm
+    EditNewTopic { change: ui.FieldChange }
+    EditNewKey { change: ui.FieldChange }
+    EditNewContent { change: ui.FieldChange }
+    ToggleNewLock
+    SaveNewFact
+    ToggleFactLock
+    ToggleFactHide
+    DeleteSelectedFact
+    UndoSelectedAudit
+    EditRuleFolder { change: ui.FieldChange }
+    PickRulePolicy { idx: u64 }
+    EditRuleNote { change: ui.FieldChange }
+    SaveNewRule
+    DeleteRule { zone: str }
+    ToggleLockdown
+    RefreshAll
+    DismissToast
+}
+
+/// Complete state of the Native GPU Desktop Window (`Nucleus.app`).
+pub struct DesktopState {
+    pub active_tab: u64,
+    pub selected_fact: u64,
+    pub selected_audit: u64,
+    pub selected_rule: u64,
+    pub search_field: ui.TextField,
+    pub show_new_fact: bool,
+    pub new_topic_field: ui.TextField,
+    pub new_key_field: ui.TextField,
+    pub new_content_field: ui.TextField,
+    pub new_fact_locked: bool,
+    pub rule_folder_field: ui.TextField,
+    pub rule_policy_idx: u64,
+    pub rule_note_field: ui.TextField,
+    pub stats: nucleus_core.Stats,
+    pub facts: Vec<nucleus_core.Fact>,
+    pub audits: Vec<nucleus_core.AuditEntry>,
+    pub rules: Vec<nucleus_core.Rule>,
+    pub active_snapshot: Option<nucleus_core.Snapshot>,
+    pub toast_text: str,
+    pub toast_tone: ui.kit.FeedbackTone,
+    pub home_dir: str,
+    pub is_demo: bool,
+}
+
+/// Initializes a `DesktopState` hydrated from the active SQLite vault.
+pub fn load_desktop_state(is_demo: bool) -> DesktopState needs { sql.Db, std.sys.Clock } fails { nucleus_core.Error } {
+    let topic_f = ui.TextField {}
+    topic_f.set("Preferences")
+
+    let s = DesktopState {
+        active_tab: 0u64,
+        selected_fact: 0u64,
+        selected_audit: 0u64,
+        selected_rule: 0u64,
+        search_field: ui.TextField {},
+        show_new_fact: false,
+        new_topic_field: move topic_f,
+        new_key_field: ui.TextField {},
+        new_content_field: ui.TextField {},
+        new_fact_locked: true,
+        rule_folder_field: ui.TextField {},
+        rule_policy_idx: 0u64,
+        rule_note_field: ui.TextField {},
+        stats: nucleus_core.Stats {
+            total_facts: 0i64,
+            locked_facts: 0i64,
+            total_rules: 0i64,
+            snapshots_count: 0i64,
+            blocked_count: 0i64,
+            lockdown: false,
+            chain_valid: true,
+        },
+        facts: [],
+        audits: [],
+        rules: [],
+        active_snapshot: .None,
+        toast_text: if is_demo {
+            "Demo Mode: Click any memory, switch to AI Flight Log to test 1-ms Undo, or add folder shields."
+        } else {
+            ""
+        },
+        toast_tone: .Info,
+        home_dir: "",
+        is_demo,
+    }
+    reload_desktop_data(mut s)?
+    s
+}
+
+/// Reloads live facts, audit log, rules, stats, and selected snapshot diff into `DesktopState`.
+pub fn reload_desktop_data(mut s: DesktopState) needs { sql.Db, std.sys.Clock } fails { nucleus_core.Error } {
+    s.stats = nucleus_core.kernel_stats()?
+    s.facts = nucleus_core.recall(s.search_field.value, 60u64, "human_ui", true)?
+    if !s.facts.is_empty() && s.selected_fact >= s.facts.len() {
+        s.selected_fact = s.facts.len() - 1u64
+    } else if s.facts.is_empty() {
+        s.selected_fact = 0u64
+    }
+
+    s.audits = nucleus_core.list_audit(45u64)?
+    if !s.audits.is_empty() && s.selected_audit >= s.audits.len() {
+        s.selected_audit = s.audits.len() - 1u64
+    } else if s.audits.is_empty() {
+        s.selected_audit = 0u64
+    }
+
+    s.rules = nucleus_core.list_rules()?
+    if !s.rules.is_empty() && s.selected_rule >= s.rules.len() {
+        s.selected_rule = s.rules.len() - 1u64
+    } else if s.rules.is_empty() {
+        s.selected_rule = 0u64
+    }
+
+    sync_desktop_snapshot(mut s)?
+}
+
+priv fn sync_desktop_snapshot(mut s: DesktopState) needs { sql.Db } fails { nucleus_core.Error } {
+    if !s.audits.is_empty() && s.selected_audit < s.audits.len() {
+        let aid = s.audits[s.selected_audit].id
+        s.active_snapshot = nucleus_core.get_snapshot(aid)?
+    } else {
+        s.active_snapshot = .None
+    }
+}
+
+priv fn refresh_desktop_safe(mut s: DesktopState) needs { sql.Db, std.sys.Clock } {
+    if (try reload_desktop_data(mut s)) is .Err(err) {
+        s.toast_tone = .Danger
+        s.toast_text = nucleus_core.format_error(err)
+    }
+}
+
+/// Processes a point-and-click UI message against the active SQLite vault and filesystem.
+pub fn apply_desktop_msg(
+    mut s: DesktopState,
+    move msg: DesktopMsg,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    match move msg {
+        .PickTab { tab } => {
+            s.active_tab = tab % 3u64
+        }
+        .SelectFact { idx } => {
+            if idx < s.facts.len() {
+                s.selected_fact = idx
+            }
+        }
+        .SelectAudit { idx } => {
+            if idx < s.audits.len() {
+                s.selected_audit = idx
+                if (try sync_desktop_snapshot(mut s)) is .Err(err) {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .SelectRule { idx } => {
+            if idx < s.rules.len() {
+                s.selected_rule = idx
+            }
+        }
+        .SearchEdited { change } => {
+            let _ = s.search_field.apply_change(change)
+            refresh_desktop_safe(mut s)
+        }
+        .ClearSearch => {
+            s.search_field.set("")
+            refresh_desktop_safe(mut s)
+        }
+        .ToggleNewFactForm => {
+            s.show_new_fact = !s.show_new_fact
+        }
+        .EditNewTopic { change } => {
+            let _ = s.new_topic_field.apply_change(change)
+        }
+        .EditNewKey { change } => {
+            let _ = s.new_key_field.apply_change(change)
+        }
+        .EditNewContent { change } => {
+            let _ = s.new_content_field.apply_change(change)
+        }
+        .ToggleNewLock => {
+            s.new_fact_locked = !s.new_fact_locked
+        }
+        .SaveNewFact => {
+            let topic = if s.new_topic_field.value.trim().is_empty() {
+                "Preferences"
+            } else {
+                s.new_topic_field.value.trim()
+            }
+            let key = s.new_key_field.value.trim()
+            let content = s.new_content_field.value.trim()
+            if key.is_empty() || content.is_empty() {
+                s.toast_tone = .Warn
+                s.toast_text = "Please fill in both Short Key and Memory Text before saving."
+                return
+            }
+            match try nucleus_core.remember(nucleus_core.FactInput {
+                topic,
+                fact_key: key.clone(),
+                content,
+                source_agent: "human",
+                as_human: true,
+            }) {
+                .Ok(_) => {
+                    if s.new_fact_locked {
+                        if (try nucleus_core.set_fact_locked(key, true)) is .Err(err) {
+                            s.toast_tone = .Danger
+                            s.toast_text = nucleus_core.format_error(err)
+                            return
+                        }
+                    }
+                    s.new_key_field.set("")
+                    s.new_content_field.set("")
+                    s.show_new_fact = false
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "Saved '${key}' to your local Memory Spine — instantly live across all connected AIs."
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .ToggleFactLock => {
+            if s.selected_fact < s.facts.len() {
+                let key = s.facts[s.selected_fact].fact_key.clone()
+                let next = s.facts[s.selected_fact].locked == 0i64
+                if (try nucleus_core.set_fact_locked(key, next)) is .Ok(true) {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = if next {
+                        "Locked '${key}' — no AI agent can overwrite or erase it."
+                    } else {
+                        "Unlocked '${key}' — AI agents may now update this memory."
+                    }
+                }
+            }
+        }
+        .ToggleFactHide => {
+            if s.selected_fact < s.facts.len() {
+                let key = s.facts[s.selected_fact].fact_key.clone()
+                let next = s.facts[s.selected_fact].hidden == 0i64
+                if (try nucleus_core.set_fact_hidden(key, next)) is .Ok(true) {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = if next { .Warn } else { .Ok }
+                    s.toast_text = if next {
+                        "Muted '${key}' — hidden from all connected AIs while kept in your vault."
+                    } else {
+                        "Unmuted '${key}' — visible again across connected AIs."
+                    }
+                }
+            }
+        }
+        .DeleteSelectedFact => {
+            if s.selected_fact < s.facts.len() {
+                let key = s.facts[s.selected_fact].fact_key.clone()
+                if (try nucleus_core.delete_fact(key)) is .Ok(true) {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Info
+                    s.toast_text = "Removed '${key}' from your Memory Spine."
+                }
+            }
+        }
+        .UndoSelectedAudit => {
+            if s.selected_audit < s.audits.len() {
+                let aid = s.audits[s.selected_audit].id
+                match try nucleus_core.rollback_action(aid, "human") {
+                    .Ok(report) => {
+                        refresh_desktop_safe(mut s)
+                        s.toast_tone = .Ok
+                        s.toast_text = "1-ms Undo Complete: ${report}"
+                    }
+                    .Err(err) => {
+                        s.toast_tone = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
+        .EditRuleFolder { change } => {
+            let _ = s.rule_folder_field.apply_change(change)
+        }
+        .PickRulePolicy { idx } => {
+            s.rule_policy_idx = idx % 3u64
+        }
+        .EditRuleNote { change } => {
+            let _ = s.rule_note_field.apply_change(change)
+        }
+        .SaveNewRule => {
+            let raw_folder = s.rule_folder_field.value.trim()
+            if raw_folder.is_empty() {
+                s.toast_tone = .Warn
+                s.toast_text = "Enter a folder or file path (for example ~/Taxes_2026) first."
+                return
+            }
+            let folder = if raw_folder == "~" && !s.home_dir.is_empty() {
+                s.home_dir.clone()
+            } else if raw_folder.starts_with("~/") && !s.home_dir.is_empty() {
+                let suffix = ""
+                suffix.push(raw_folder[2u64..raw_folder.len()])
+                std.path.join(s.home_dir, suffix)
+            } else {
+                raw_folder.clone()
+            }
+            let policy = if s.rule_policy_idx == 0u64 {
+                "blocked"
+            } else if s.rule_policy_idx == 1u64 {
+                "snapshot"
+            } else {
+                "readonly"
+            }
+            let default_note = if policy == "blocked" {
+                "Blocked by human owner — zero AI access"
+            } else if policy == "snapshot" {
+                "Protected folder — automatic byte snapshot before AI edits"
+            } else {
+                "Read-only folder — AI may read but never modify"
+            }
+            let note = if s.rule_note_field.value.trim().is_empty() {
+                default_note
+            } else {
+                s.rule_note_field.value.trim()
+            }
+            match try nucleus_core.set_rule(folder, policy, note) {
+                .Ok(_) => {
+                    s.rule_folder_field.set("")
+                    s.rule_note_field.set("")
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "Folder Shield Active: ${nucleus_core.clean_path(folder)} -> ${policy}"
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .DeleteRule { zone } => {
+            if (try nucleus_core.remove_rule(zone)) is .Ok(true) {
+                refresh_desktop_safe(mut s)
+                s.toast_tone = .Info
+                s.toast_text = "Removed folder boundary rule for ${zone}."
+            }
+        }
+        .ToggleLockdown => {
+            let next = !s.stats.lockdown
+            if (try nucleus_core.set_lockdown(next, "human")) is .Ok(_) {
+                refresh_desktop_safe(mut s)
+                s.toast_tone = if next { .Danger } else { .Ok }
+                s.toast_text = if next {
+                    "GLOBAL PANIC LOCKDOWN ON: All AI file writes and memory edits are frozen!"
+                } else {
+                    "Panic Lockdown lifted: normal deterministic folder rules active."
+                }
+            }
+        }
+        .RefreshAll => {
+            refresh_desktop_safe(mut s)
+            s.toast_tone = .Info
+            s.toast_text = "Synced latest cross-AI memories and flight log from local vault."
+        }
+        .DismissToast => {
+            s.toast_text = ""
+        }
+    }
+}
+
+/// Declaratively renders the Native GPU Desktop Window in NextScaleAI Dark Obsidian colors.
+pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let theme = ui.tokens.Theme.Dark
+    let bg_obsidian = ui.Color.srgb(9u8, 14u8, 24u8, 1.0f32)
+    let surface_card = ui.Color.srgb(16u8, 24u8, 39u8, 1.0f32)
+    let surface_sel = ui.Color.srgb(24u8, 43u8, 73u8, 1.0f32)
+    let surface_hover = ui.Color.srgb(20u8, 32u8, 52u8, 1.0f32)
+    let border_slate = ui.Color.srgb(45u8, 62u8, 90u8, 1.0f32)
+    let border_cyan = ui.Color.srgb(56u8, 189u8, 248u8, 0.75f32)
+
+    let ink_white = ui.Color.srgb(244u8, 247u8, 252u8, 1.0f32)
+    let ink_cyan = ui.Color.srgb(56u8, 189u8, 248u8, 1.0f32)
+    let ink_teal = ui.Color.srgb(20u8, 184u8, 166u8, 1.0f32)
+    let ink_amber = ui.Color.srgb(251u8, 191u8, 36u8, 1.0f32)
+    let ink_coral = ui.Color.srgb(251u8, 113u8, 133u8, 1.0f32)
+    let ink_muted = ui.Color.srgb(148u8, 163u8, 184u8, 1.0f32)
+
+    let root_st = v.style(ui.Style {
+        bg: .Some(bg_obsidian),
+        pad: ui.Insets.all(18.0f32),
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets.xy(18.0f32, 14.0f32),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ink_cyan),
+        font: ui.Font.sized(22.0f32, 1u8),
+    })
+    let subtitle_st = v.style(ui.Style {
+        color: .Some(ink_muted),
+        font: ui.Font.sized(12.5f32, 0u8),
+    })
+
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        // Top Brand & Sovereignty Status Bar
+        v.row("top_header", ui.Box { style: header_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 14.0f32 }) { mut v =>
+            v.col("brand_col", ui.Box { w: .Hug, h: .Hug, gap: 4.0f32 }) { mut v =>
+                v.row("brand_line", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0f32 }) { mut v =>
+                    v.text("brand_title", "NUCLEUS", title_st)
+                    let mode_lbl = if s.is_demo { "DEMO SANDBOX" } else { "LIVE MAC VAULT" }
+                    ui.kit.badge(mut v, "mode_badge", mode_lbl, .Accent, theme)
+                    ui.kit.badge(mut v, "airgap_badge", "NO .NET  ·  NO .PROCESS", .Ok, theme)
+                    if s.stats.chain_valid {
+                        ui.kit.badge(mut v, "chain_badge", "BLAKE3 VERIFIED", .Ok, theme)
+                    } else {
+                        ui.kit.badge(mut v, "chain_badge", "CHAIN ALERT", .Danger, theme)
+                    }
+                }
+                v.text(
+                    "brand_sub",
+                    "${s.stats.total_facts} Shared Memories (${s.stats.locked_facts} Locked)   ·   ${s.stats.total_rules} Protected Folders   ·   ${s.stats.snapshots_count} Undo Snapshots   ·   ${s.stats.blocked_count} Threats Blocked",
+                    subtitle_st,
+                )
+            }
+
+            v.row("header_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 14.0f32 }) { mut v =>
+                ui.kit.switch_compact(
+                    mut v,
+                    "panic_switch",
+                    "Freeze All AIs",
+                    s.stats.lockdown,
+                    DesktopMsg.ToggleLockdown,
+                    theme,
+                )
+                ui.kit.button(
+                    mut v,
+                    "refresh_btn",
+                    "Refresh",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    theme,
+                    DesktopMsg.RefreshAll,
+                )
+            }
+        }
+
+        // Top Navigation Segmented Bar
+        v.row("nav_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0f32 }) { mut v =>
+            let tabs: Vec<str> = [
+                "Memory Spine (Who I Am)",
+                "AI Flight Log & 1-ms Undo",
+                "Folder Shield & Rules",
+            ]
+            ui.kit.segments(
+                mut v,
+                "main_tabs",
+                tabs.view_of(),
+                s.active_tab,
+                690.0f32,
+                theme,
+                { choice => DesktopMsg.PickTab { tab: choice } },
+            )
+
+            if s.active_tab == 0u64 {
+                let btn_lbl = if s.show_new_fact { "Close Form" } else { "+ Add Memory" }
+                ui.kit.button(
+                    mut v,
+                    "new_mem_toggle",
+                    btn_lbl,
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                    theme,
+                    DesktopMsg.ToggleNewFactForm,
+                )
+            }
+        }
+
+        if !s.toast_text.is_empty() {
+            ui.kit.toast(
+                mut v,
+                "live_toast",
+                s.toast_tone,
+                s.toast_text,
+                "Dismiss",
+                theme,
+                .Some(DesktopMsg.DismissToast),
+            )
+        }
+
+        if s.active_tab == 0u64 {
+            draw_gui_memory_tab(
+                s,
+                mut v,
+                theme,
+                surface_card,
+                surface_sel,
+                surface_hover,
+                border_slate,
+                border_cyan,
+                ink_white,
+                ink_cyan,
+                ink_teal,
+                ink_amber,
+                ink_muted,
+            )
+        } else if s.active_tab == 1u64 {
+            draw_gui_audit_tab(
+                s,
+                mut v,
+                theme,
+                surface_card,
+                surface_sel,
+                surface_hover,
+                border_slate,
+                border_cyan,
+                ink_white,
+                ink_cyan,
+                ink_teal,
+                ink_amber,
+                ink_coral,
+                ink_muted,
+            )
+        } else {
+            draw_gui_rules_tab(
+                s,
+                mut v,
+                theme,
+                surface_card,
+                border_slate,
+                ink_white,
+                ink_cyan,
+                ink_teal,
+                ink_amber,
+                ink_coral,
+                ink_muted,
+            )
+        }
+    }
+}
+
+priv fn draw_gui_memory_tab(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    theme: ui.tokens.Theme,
+    surface_card: ui.Color,
+    surface_sel: ui.Color,
+    surface_hover: ui.Color,
+    border_slate: ui.Color,
+    border_cyan: ui.Color,
+    ink_white: ui.Color,
+    ink_cyan: ui.Color,
+    ink_teal: ui.Color,
+    ink_amber: ui.Color,
+    ink_muted: ui.Color,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets.all(14.0f32),
+        clip_children: true,
+    })
+    let row_unsel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        hover_bg: .Some(surface_hover),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 10.0f32),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(surface_sel),
+        border: .Some(border_cyan),
+        border_w: 1.5f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 10.0f32),
+    })
+    let heading_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(16.0f32, 1u8) })
+    let key_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(14.5f32, 1u8) })
+    let body_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(14.5f32, 0u8) })
+    let meta_st = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(12.5f32, 0u8) })
+    let accent_st = v.style(ui.Style { color: .Some(ink_cyan), font: ui.Font.sized(18.0f32, 1u8) })
+    let status_ok_st = v.style(ui.Style { color: .Some(ink_teal), font: ui.Font.sized(13.0f32, 1u8) })
+    let status_lock_st = v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(13.0f32, 1u8) })
+
+    // Optional visual "+ Add Memory" card
+    if s.show_new_fact {
+        v.col("new_fact_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+            v.text("nf_title", "Add a New Cross-AI Memory (Shared Instantly via MCP)", heading_st)
+            v.row("nf_top_inputs", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
+                v.col("nf_topic_box", ui.Box { w: .Fixed(220.0f32), h: .Hug }) { mut v =>
+                    ui.kit.field(mut v, "nf_topic", "Topic (Identity, Boundaries...)", s.new_topic_field, theme, { move ch => DesktopMsg.EditNewTopic { change: move ch } })
+                }
+                v.col("nf_key_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.field(mut v, "nf_key", "Short Key (e.g. writing_tone)", s.new_key_field, theme, { move ch => DesktopMsg.EditNewKey { change: move ch } })
+                }
+            }
+            ui.kit.field(mut v, "nf_body", "What every connected AI should know", s.new_content_field, theme, { move ch => DesktopMsg.EditNewContent { change: move ch } })
+            v.row("nf_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                ui.kit.switch_compact(mut v, "nf_lock_sw", "Lock so no AI can overwrite this", s.new_fact_locked, DesktopMsg.ToggleNewLock, theme)
+                v.row("nf_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32 }) { mut v =>
+                    ui.kit.button(mut v, "nf_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, DesktopMsg.ToggleNewFactForm)
+                    ui.kit.button(mut v, "nf_save", "Save Memory", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, DesktopMsg.SaveNewFact)
+                }
+            }
+        }
+    }
+
+    // Two-column main workspace
+    v.row("mem_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
+        // Left Column: Search + Scrollable Memory Cards
+        v.col("mem_left", ui.Box { style: panel_st, w: .Fixed(430.0f32), h: .Fill, gap: 10.0f32 }) { mut v =>
+            v.row("search_bar_row", ui.Box { w: .Fill, h: .Hug, align: .End, gap: 8.0f32 }) { mut v =>
+                v.col("search_field_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.field(
+                        mut v,
+                        "mem_search_field",
+                        "Instant Fuzzy Search (${s.facts.len()} facts)",
+                        s.search_field,
+                        theme,
+                        { move ch => DesktopMsg.SearchEdited { change: move ch } },
+                    )
+                }
+                if !s.search_field.value.is_empty() {
+                    ui.kit.button(mut v, "clear_search_btn", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, DesktopMsg.ClearSearch)
+                }
+            }
+
+            v.scroll("mem_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                if s.facts.is_empty() {
+                    v.text("mem_empty", "No matching memories found.", meta_st)
+                } else {
+                    for i in 0u64..s.facts.len() {
+                        let item = s.facts[i].clone()
+                        let is_sel = i == s.selected_fact
+                        let st = if is_sel { row_sel_st } else { row_unsel_st }
+                        v.col_at("fact_card", i, ui.Box { style: st, w: .Fill, h: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.row("fc_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("fc_key", item.fact_key, key_st)
+                                if item.hidden != 0i64 {
+                                    ui.kit.badge(mut v, "fc_b", "MUTED", .Warn, theme)
+                                } else if item.locked != 0i64 {
+                                    ui.kit.badge(mut v, "fc_b", "LOCKED", .Accent, theme)
+                                } else {
+                                    ui.kit.badge(mut v, "fc_b", "SHARED", .Ok, theme)
+                                }
+                            }
+                            v.text("fc_meta", "${item.topic}   ·   via ${item.source_agent}", meta_st)
+                            v.on_click(DesktopMsg.SelectFact { idx: i })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right Column: Selected Memory Inspector & Point-and-Click Controls
+        v.col("mem_right", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
+            if s.facts.is_empty() || s.selected_fact >= s.facts.len() {
+                v.text("no_fact_sel", "Click any memory on the left (or click '+ Add Memory') to inspect and control it.", meta_st)
+            } else {
+                let f = s.facts[s.selected_fact].clone()
+                v.row("detail_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("detail_key", f.fact_key, accent_st)
+                    ui.kit.badge(mut v, "detail_topic", f.topic, .Neutral, theme)
+                }
+
+                v.text(
+                    "detail_source",
+                    "Learned via: ${f.source_agent}   ·   Recalled by AIs: ${f.recall_count}x   ·   Updated: ${f.updated_at}",
+                    meta_st,
+                )
+
+                if f.hidden != 0i64 {
+                    v.text("detail_status", "MUTED FROM AI: Hidden from every AI agent until you unmute below.", status_lock_st)
+                } else if f.locked != 0i64 {
+                    v.text("detail_status", "HUMAN LOCKED: All AIs can read this rule, and NO AI can overwrite or delete it.", status_lock_st)
+                } else {
+                    v.text("detail_status", "LIVE ACROSS ALL AIs: Shared in 0.2 ms across Claude, Codex, Antigravity & MCP clients.", status_ok_st)
+                }
+
+                ui.kit.divider_oriented(mut v, "mem_div_1", .Horizontal, theme)
+
+                v.scroll("detail_body_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.text_box("detail_content", f.content, .Fill, .Hug, body_st)
+                }
+
+                ui.kit.divider_oriented(mut v, "mem_div_2", .Horizontal, theme)
+
+                v.row("detail_controls", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 14.0f32 }) { mut v =>
+                    v.row("detail_switches", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 18.0f32 }) { mut v =>
+                        ui.kit.switch(
+                            mut v,
+                            "sw_lock_fact",
+                            "Human Lock (Block AI Edits)",
+                            f.locked != 0i64,
+                            DesktopMsg.ToggleFactLock,
+                            theme,
+                        )
+                        ui.kit.switch(
+                            mut v,
+                            "sw_hide_fact",
+                            "Mute From All AIs",
+                            f.hidden != 0i64,
+                            DesktopMsg.ToggleFactHide,
+                            theme,
+                        )
+                    }
+                    ui.kit.button(
+                        mut v,
+                        "del_fact_btn",
+                        "Delete",
+                        ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
+                        theme,
+                        DesktopMsg.DeleteSelectedFact,
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_audit_tab(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    theme: ui.tokens.Theme,
+    surface_card: ui.Color,
+    surface_sel: ui.Color,
+    surface_hover: ui.Color,
+    border_slate: ui.Color,
+    border_cyan: ui.Color,
+    ink_white: ui.Color,
+    ink_cyan: ui.Color,
+    ink_teal: ui.Color,
+    ink_amber: ui.Color,
+    ink_coral: ui.Color,
+    ink_muted: ui.Color,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets.all(14.0f32),
+        clip_children: true,
+    })
+    let row_unsel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        hover_bg: .Some(surface_hover),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 10.0f32),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(surface_sel),
+        border: .Some(border_cyan),
+        border_w: 1.5f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 10.0f32),
+    })
+    let heading_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(15.5f32, 1u8) })
+    let title_cyan_st = v.style(ui.Style { color: .Some(ink_cyan), font: ui.Font.sized(17.5f32, 1u8) })
+    let row_title_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(14.0f32, 1u8) })
+    let body_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(13.5f32, 0u8) })
+    let meta_st = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(12.5f32, 0u8) })
+    let ok_st = v.style(ui.Style { color: .Some(ink_teal), font: ui.Font.sized(13.5f32, 1u8) })
+    let warn_st = v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(13.5f32, 1u8) })
+    let danger_st = v.style(ui.Style { color: .Some(ink_coral), font: ui.Font.sized(13.5f32, 1u8) })
+
+    v.row("audit_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
+        // Left Column: Tamper-Evident AI Flight Log Timeline
+        v.col("audit_left", ui.Box { style: panel_st, w: .Fixed(445.0f32), h: .Fill, gap: 10.0f32 }) { mut v =>
+            v.text("audit_hdr", "Tamper-Evident AI Flight Log (${s.audits.len()} events)", heading_st)
+            v.scroll("audit_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                if s.audits.is_empty() {
+                    v.text("audit_empty", "No AI activity logged yet.", meta_st)
+                } else {
+                    for i in 0u64..s.audits.len() {
+                        let ev = s.audits[i].clone()
+                        let is_sel = i == s.selected_audit
+                        let st = if is_sel { row_sel_st } else { row_unsel_st }
+                        let tone: ui.kit.BadgeTone = if ev.verdict == "BLOCKED" || ev.verdict == "LOCKDOWN_ON" {
+                            .Danger
+                        } else if ev.verdict == "SNAPSHOTTED" {
+                            .Warn
+                        } else if ev.verdict == "ROLLED_BACK" {
+                            .Accent
+                        } else {
+                            .Ok
+                        }
+                        v.col_at("audit_card", i, ui.Box { style: st, w: .Fill, h: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.row("ac_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("ac_agent", "#${ev.id}  ${ev.agent} -> ${ev.action}", row_title_st)
+                                ui.kit.badge(mut v, "ac_b", ev.verdict, tone, theme)
+                            }
+                            v.text("ac_target", ev.target, meta_st)
+                            v.on_click(DesktopMsg.SelectAudit { idx: i })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right Column: Byte Snapshot Diff & 1-Click Undo Button
+        v.col("audit_right", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+            if s.audits.is_empty() || s.selected_audit >= s.audits.len() {
+                v.text("no_audit_sel", "Click any event on the left to inspect its cryptographic record or undo an AI file edit.", meta_st)
+            } else {
+                let ev = s.audits[s.selected_audit].clone()
+                v.text("ev_title", "Event #${ev.id}   ·   ${ev.agent} -> ${ev.action}", title_cyan_st)
+                v.text_box("ev_target_line", "Target: ${ev.target}", .Fill, .Hug, body_st)
+
+                let v_style = if ev.verdict == "BLOCKED" { danger_st } else if ev.verdict == "SNAPSHOTTED" { warn_st } else { ok_st }
+                v.text_box("ev_verdict_line", "${ev.verdict}: ${ev.detail}", .Fill, .Hug, v_style)
+                v.text(
+                    "ev_chain_line",
+                    "BLAKE3 Audit Chain: ${nucleus_core.short_hash(ev.prev_hash)} -> ${nucleus_core.short_hash(ev.chain_hash)}   ·   ${ev.created_at}",
+                    meta_st,
+                )
+
+                ui.kit.divider_oriented(mut v, "audit_div_1", .Horizontal, theme)
+
+                if s.active_snapshot is .Some(snap) {
+                    v.row("snap_action_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        if snap.rolled_back != 0i64 {
+                            v.text("snap_done", "Restored to exact pre-AI bytes (BLAKE3 ${nucleus_core.short_hash(snap.before_hash)})", ok_st)
+                        } else {
+                            v.text("snap_ready", "Pre-AI byte snapshot saved — reversible in < 1 millisecond:", warn_st)
+                            ui.kit.button(
+                                mut v,
+                                "undo_now_btn",
+                                "Undo AI Edit Now (< 1 ms)",
+                                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                                theme,
+                                DesktopMsg.UndoSelectedAudit,
+                            )
+                        }
+                    }
+
+                    let diff_preview = nucleus_core.preview_diff(snap.before_text, snap.after_text)
+                    v.scroll("diff_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.text_box("diff_body", diff_preview, .Fill, .Hug, body_st)
+                    }
+                } else {
+                    v.text("no_snap_note", "No file bytes on disk were modified during this event.", meta_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_gui_rules_tab(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    theme: ui.tokens.Theme,
+    surface_card: ui.Color,
+    border_slate: ui.Color,
+    ink_white: ui.Color,
+    ink_cyan: ui.Color,
+    ink_teal: ui.Color,
+    ink_amber: ui.Color,
+    ink_coral: ui.Color,
+    ink_muted: ui.Color,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets.all(14.0f32),
+        clip_children: true,
+    })
+    let inner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(11u8, 17u8, 28u8, 1.0f32)),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 10.0f32),
+    })
+    let heading_st = v.style(ui.Style { color: .Some(ink_cyan), font: ui.Font.sized(16.5f32, 1u8) })
+    let zone_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(14.0f32, 1u8) })
+    let body_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(13.5f32, 0u8) })
+    let meta_st = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(12.5f32, 0u8) })
+    let ok_st = v.style(ui.Style { color: .Some(ink_teal), font: ui.Font.sized(13.5f32, 1u8) })
+    let warn_st = v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(13.5f32, 1u8) })
+    let danger_st = v.style(ui.Style { color: .Some(ink_coral), font: ui.Font.sized(13.5f32, 1u8) })
+
+    v.row("rules_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
+        // Left Column: Active Protected Non-Git Folders
+        v.col("rules_left", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+            v.text("rules_hdr", "Protected Non-Git Folders & Files (${s.rules.len()} active rules)", heading_st)
+            v.scroll("rules_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                for i in 0u64..s.rules.len() {
+                    let r = s.rules[i].clone()
+                    let z_copy = r.zone_prefix.clone()
+                    let tone: ui.kit.BadgeTone = if r.policy == "blocked" {
+                        .Danger
+                    } else if r.policy == "readonly" {
+                        .Warn
+                    } else {
+                        .Ok
+                    }
+                    v.col_at("rule_card", i, ui.Box { style: inner_st, w: .Fill, h: .Hug, gap: 6.0f32 }) { mut v =>
+                        v.row("rc_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("rc_zone", r.zone_prefix, zone_st)
+                            v.row("rc_right", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0f32 }) { mut v =>
+                                ui.kit.badge(mut v, "rc_b", r.policy, tone, theme)
+                                ui.kit.button(
+                                    mut v,
+                                    "rc_del",
+                                    "Remove",
+                                    ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                                    theme,
+                                    DesktopMsg.DeleteRule { zone: z_copy },
+                                )
+                            }
+                        }
+                        v.text("rc_note", r.note, meta_st)
+                    }
+                }
+
+                v.col("builtin_shield_card", ui.Box { style: inner_st, w: .Fill, h: .Hug, gap: 4.0f32 }) { mut v =>
+                    v.text("bs_title", "Always-On Built-In Credential Shield (*.pem, *.key, ~/.ssh/*)", danger_st)
+                    v.text("bs_desc", "Hardcoded inside Nucleus core — private keys are blocked even without a custom rule.", meta_st)
+                }
+            }
+        }
+
+        // Right Column: Visual "Add Folder Rule" Form + Blood Compile-Time Security Card
+        v.col("rules_right", ui.Box { w: .Fixed(450.0f32), h: .Fill, gap: 14.0f32 }) { mut v =>
+            v.col("add_rule_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+                v.text("ar_title", "Protect a Folder or File", heading_st)
+                ui.kit.field(
+                    mut v,
+                    "ar_path_field",
+                    "Folder or File Path (e.g. ~/Taxes_2026)",
+                    s.rule_folder_field,
+                    theme,
+                    { move ch => DesktopMsg.EditRuleFolder { change: move ch } },
+                )
+                let policies: Vec<str> = ["Block AI Cold", "Auto-Snapshot", "Read-Only"]
+                ui.kit.segments(
+                    mut v,
+                    "ar_policy_seg",
+                    policies.view_of(),
+                    s.rule_policy_idx,
+                    415.0f32,
+                    theme,
+                    { idx => DesktopMsg.PickRulePolicy { idx } },
+                )
+                ui.kit.field(
+                    mut v,
+                    "ar_note_field",
+                    "Optional Note",
+                    s.rule_note_field,
+                    theme,
+                    { move ch => DesktopMsg.EditRuleNote { change: move ch } },
+                )
+                ui.kit.button(
+                    mut v,
+                    "ar_save_btn",
+                    "Add Folder Rule",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true },
+                    theme,
+                    DesktopMsg.SaveNewRule,
+                )
+            }
+
+            v.col("proof_card", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                v.text("pf_title", "Compile-Time Blood Guarantees", heading_st)
+                if s.stats.lockdown {
+                    v.text_box("pf_ld", "PANIC LOCKDOWN ACTIVE: All connected AIs are frozen in read-only mode.", .Fill, .Hug, danger_st)
+                } else {
+                    v.text_box("pf_ld", "Shield Active: Normal deterministic folder boundaries enforced.", .Fill, .Hug, ok_st)
+                }
+                v.text_box("pf_1", "• Zero Internet (.Net absent): The Blood compiler refuses any code or dependency that opens a network socket.", .Fill, .Hug, body_st)
+                v.text_box("pf_2", "• Zero Shell (.Process absent): Nucleus cannot spawn shell commands even under prompt injection.", .Fill, .Hug, body_st)
+                v.text_box("pf_3", "• Unlimited AIs via MCP: Plugs into Claude, Antigravity, Codex, ChatGPT, Cursor, T3 Code & local models.", .Fill, .Hug, warn_st)
+            }
+        }
+    }
+}
+
+/// Opens the Native Metal GPU Desktop Window on macOS / Linux (`0` clean exit).
+pub fn run_desktop_gui(
+    is_demo: bool,
+) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let state = match try load_desktop_state(is_demo) {
+        .Ok(st) => st,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("nucleus gui: ${nucleus_core.format_error(err)}")
+            return 1u8
+        }
+    }
+    state.home_dir = std.sys.Env.var("HOME") ?? ""
+    let title = if is_demo {
+        "Nucleus — Personal AI Kernel (Demo Sandbox)"
+    } else {
+        "Nucleus — Personal AI Kernel"
+    }
+    ui.app.run(
+        title,
+        1120.0f32,
+        720.0f32,
+        move state,
+        draw_desktop_gui,
+        { mut s, move msg, mut _cmds => apply_desktop_msg(mut s, move msg) },
+    )
+}

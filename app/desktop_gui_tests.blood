@@ -1,0 +1,50 @@
+namespace nucleus
+
+test "headless GPU-free desktop GUI renders all 3 tabs, saves memories, rolls back AI edits, and toggles lockdown" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        nucleus_core.seed_demo_state("gui_demo")?
+
+        let state = load_desktop_state(true)?
+        let scene = ui.Scene.new<DesktopMsg>(1120.0f32, 720.0f32)
+        let shell = ui.FakeShell {}
+
+        // 1. Render Tab 1 (Memory Spine) + open "+ Add Memory" form and save a new memory visually
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        apply_desktop_msg(mut state, .ToggleNewFactForm)
+        assert state.show_new_fact
+        state.new_topic_field.set("Identity")
+        state.new_key_field.set("gui_created_rule")
+        state.new_content_field.set("Added straight from the native desktop GUI without Terminal")
+        apply_desktop_msg(mut state, .SaveNewFact)
+        assert !state.show_new_fact
+        let found = nucleus_core.recall("native desktop GUI", 5u64, "human_ui", true)?
+        assert found.len() == 1u64
+        assert found[0u64].locked == 1i64
+
+        // 2. Switch to Tab 2 (AI Flight Log & 1-ms Undo), select the snapshotted launch_script.md edit, and click Undo!
+        apply_desktop_msg(mut state, .PickTab { tab: 1u64 })
+        assert state.active_tab == 1u64
+        for i in 0u64..state.audits.len() {
+            if state.audits[i].verdict == "SNAPSHOTTED" {
+                apply_desktop_msg(mut state, .SelectAudit { idx: i })
+            }
+        }
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        apply_desktop_msg(mut state, .UndoSelectedAudit)
+        let restored = std.sys.Fs.read_text("gui_demo/Workspace/launch_script.md")?
+        assert restored.contains("Human Original")
+
+        // 3. Switch to Tab 3 (Folder Shield), add a ~/Taxes_2026 rule visually, and toggle Freeze All AIs
+        apply_desktop_msg(mut state, .PickTab { tab: 2u64 })
+        state.home_dir = "/sandbox_home"
+        state.rule_folder_field.set("~/Taxes_2026")
+        apply_desktop_msg(mut state, .SaveNewRule)
+        let (tax_policy, _) = nucleus_core.evaluate_path("/sandbox_home/Taxes_2026/return.pdf")?
+        assert tax_policy == "blocked"
+
+        apply_desktop_msg(mut state, .ToggleLockdown)
+        assert state.stats.lockdown
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        assert nucleus_core.verify_audit_chain()?
+    }
+}

@@ -40,13 +40,16 @@ jobs:
           blood check --all-errors
           blood lint
 
-      - name: Run in-memory capability, MCP, property & TUI tests
+      - name: Run in-memory capability, MCP, property, TUI & Desktop GUI tests
         run: |
           blood test
 
-      - name: Build native binary & run end-to-end MCP stdio smoke test
+      - name: Build native binary, macOS Nucleus.app bundle & MCP stdio smoke test
         run: |
           blood build nucleus.main -o ./nucleus
+          sh scripts/build_macos_app.sh
+          test -x dist/Nucleus.app/Contents/MacOS/Nucleus
+          test -f dist/Nucleus.app/Contents/Resources/AppIcon.icns
           ./nucleus --version
           ./nucleus status --demo
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nucleus_briefing","arguments":{"agent":"ci_agent"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' | ./nucleus serve --db /tmp/nucleus-ci.db | grep -q "NUCLEUS HUMAN BRIEFING"

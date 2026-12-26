@@ -110,8 +110,10 @@ NUCLEUS v0.1.0 — Your Air-Gapped Personal AI Kernel (Built in Blood)
   Compile-time guaranteed: NO .Net (internet) and NO .Process (shell execution).
 
 EVERYDAY COMMANDS:
-  nucleus                         Open your live Human Sovereign Cockpit (TUI)
-  nucleus demo [--reset]          Open interactive Demo Cockpit pre-loaded for exploring/filming
+  nucleus                         Open the Native Desktop App window (no Terminal needed!)
+  nucleus gui [--demo]            Open the Native GPU Desktop App window
+  nucleus demo [--reset] [--tui]  Open interactive Demo Sandbox (Desktop App by default, or --tui)
+  nucleus tui [--demo]            Open the interactive Terminal UI (TUI) for SSH / terminal users
   nucleus status [--demo]         Show kernel health, memory counts, and BLAKE3 chain check
   nucleus briefing [--demo]       Show the exact Constitutional Briefing AIs receive
 

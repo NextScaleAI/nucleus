@@ -7,6 +7,7 @@ pub fn main() -> u8 {
         std.os.ExitCleanup,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
+        ui.WindowHost,
     } {
         let args = std.os.args()
 
@@ -26,8 +27,9 @@ pub fn main() -> u8 {
             return 0u8
         }
 
-        let verb = if args.is_empty() { "cockpit" } else { args[0u64].clone() }
+        let verb = if args.is_empty() { "gui" } else { args[0u64].clone() }
         let is_demo = verb == "demo" || has_flag(args, "--demo")
+        let want_tui = verb == "tui" || verb == "cockpit" || has_flag(args, "--tui")
         let reset_demo = has_flag(args, "--reset")
         let custom_db = flag_value(args, "--db")
         let (db_path, sandbox_dir) = resolve_paths(is_demo, custom_db)
@@ -46,14 +48,21 @@ pub fn main() -> u8 {
                     nucleus_core.seed_demo_state(sandbox_dir)?
                 }
 
-                if verb == "cockpit" || verb == "demo" {
+                if want_tui {
                     run_cockpit_live(is_demo)
+                } else if verb == "gui" || verb == "demo" {
+                    let gui_rc = run_desktop_gui(is_demo)
+                    if gui_rc == 2u8 {
+                        run_cockpit_live(is_demo)
+                    } else {
+                        gui_rc
+                    }
                 } else if verb == "serve" {
                     run_mcp_server()
                 } else {
                     let rest = Vec.new<str>()
                     for i in 1u64..args.len() {
-                        if args[i] != "--demo" && args[i] != "--reset" {
+                        if args[i] != "--demo" && args[i] != "--reset" && args[i] != "--tui" {
                             rest.push(args[i].clone())
                         }
                     }
