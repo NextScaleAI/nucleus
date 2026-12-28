@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/nextscaleai/nucleus.svg)](https://bloodpkg.org/pkg/nextscaleai/nucleus/)
+
 <div align="center">
 
 <picture>
