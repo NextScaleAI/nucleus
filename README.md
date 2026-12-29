@@ -14,7 +14,7 @@
 
 <br><br>
 
-<img alt="How Nucleus Works — Air-Gapped Human Kernel Between AI Agents and Your Machine" src="docs/assets/architecture.png" width="100%">
+<img alt="How Nucleus v0.3.0 Works — Two-Room AI Safe for Self-Sustaining Agents (Offline Room 1 Vault + Optional Room 2 Blind-Password Messenger)" src="docs/assets/architecture.png" width="100%">
 
 </div>
 
@@ -181,7 +181,7 @@ Nucleus was built to showcase what makes **Blood** special in a compact, readabl
 - **Workspace Layout**:
   - [`pkg/nucleus_core/`](pkg/nucleus_core/) — Pure-Blood, zero-FFI kernel library (`mcp`, `sql` + `bsqlite`, `fuzzy`, `std.hash.blake3`). Importable in other Blood projects via:
     ```sh
-    blood pkg add github:NextScaleAI/nucleus@v0.2.1 --path pkg/nucleus_core
+    blood pkg add github:NextScaleAI/nucleus@v0.3.0 --path pkg/nucleus_core
     ```
   - [`app/`](app/) — Native Metal GPU desktop app (`pkg/ui` + embedded Retina Orbital logo in [`app/desktop_gui.blood`](app/desktop_gui.blood) and [`app/brand_logo.blood`](app/brand_logo.blood)), retained-frame Terminal UI (`pkg/tui` in [`app/cockpit_tui.blood`](app/cockpit_tui.blood)), `mcp.stdio` server, and CLI.
 - **100% In-Memory & Headless GPU-Free Testing (`needs` / `provide`)**:
