@@ -54,6 +54,8 @@ pub struct Stats {
     pub total_rules: i64,
     pub snapshots_count: i64,
     pub blocked_count: i64,
+    pub pending_airlock: i64,
+    pub blind_services_count: i64,
     pub lockdown: bool,
     pub chain_valid: bool,
 }
@@ -66,7 +68,7 @@ pub enum WriteOutcome {
 }
 
 @derive(sql.Row, Copy)
-priv struct IdRow {
+pub struct IdRow {
     pub id: i64,
 }
 
@@ -205,39 +207,95 @@ priv fn is_sensitive_builtin_path(clean: str) -> Option<str> {
     if clean == "~" || clean.starts_with("~/") {
         return .Some("Unexpanded '~' home path is blocked; resolve home directory first")
     }
-    if clean == "nucleus.db"
-        || clean.ends_with("/nucleus.db")
-        || clean == "nucleus_demo.db"
-        || clean.ends_with("/nucleus_demo.db")
-        || clean.ends_with(".db-wal")
-        || clean.ends_with(".db-shm")
-        || clean.ends_with(".db-journal")
-        || clean.contains("/.local/share/nucleus/")
-        || clean.starts_with(".local/share/nucleus/")
+    // Lowercase before matching so mixed-case paths (e.g. `.ENV`, `/.SSH/`, `/library/launchagents`)
+    // cannot bypass shields on case-insensitive macOS APFS or Windows filesystems.
+    let lower = ascii_lower(clean)
+    if lower == "nucleus.db"
+        || lower.ends_with("/nucleus.db")
+        || lower == "nucleus_demo.db"
+        || lower.ends_with("/nucleus_demo.db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.contains("/.local/share/nucleus/")
+        || lower.starts_with(".local/share/nucleus/")
     {
         return .Some("Built-in Nucleus self-protection shield (vault database files cannot be modified by AI)")
     }
-    if clean.ends_with(".pem")
-        || clean.ends_with(".key")
-        || clean.ends_with(".p12")
-        || clean.ends_with(".pfx")
-        || clean.ends_with(".kdbx")
-        || clean == "id_rsa"
-        || clean.ends_with("/id_rsa")
-        || clean == "id_ed25519"
-        || clean.ends_with("/id_ed25519")
-        || clean.contains("/.ssh/")
-        || clean.starts_with(".ssh/")
-        || clean.contains("/.gnupg/")
-        || clean.starts_with(".gnupg/")
-        || clean.contains("/.aws/")
-        || clean.starts_with(".aws/")
-        || clean == ".env"
-        || clean.ends_with("/.env")
-        || clean.starts_with(".env.")
-        || clean.contains("/.env.")
+    if lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".kdbx")
+        || lower == "id_rsa"
+        || lower.ends_with("/id_rsa")
+        || lower == "id_ed25519"
+        || lower.ends_with("/id_ed25519")
+        || lower.contains("/.ssh/")
+        || lower.starts_with(".ssh/")
+        || lower.contains("/.gnupg/")
+        || lower.starts_with(".gnupg/")
+        || lower.contains("/.aws/")
+        || lower.starts_with(".aws/")
+        || lower == ".env"
+        || lower.ends_with("/.env")
+        || lower.starts_with(".env.")
+        || lower.contains("/.env.")
+        || lower == "oauth_creds.json"
+        || lower.ends_with("/oauth_creds.json")
+        || lower.ends_with("/cookies.sqlite")
+        || lower.ends_with("/cookies.binarycookies")
     {
-        return .Some("Built-in credential, keyfile & secret shield (.pem/.key/.ssh/.aws/.gnupg/.env)")
+        return .Some("Built-in credential, keyfile & secret shield (.pem/.key/.ssh/.aws/.gnupg/.env/oauth_creds)")
+    }
+    if lower.contains("/library/launchagents")
+        || lower.starts_with("library/launchagents")
+        || lower.contains("/library/launchdaemons")
+        || lower.starts_with("library/launchdaemons")
+        || lower.contains("/.config/systemd/")
+        || lower.starts_with(".config/systemd/")
+        || lower.starts_with("/etc/systemd/")
+        || lower.starts_with("/etc/cron")
+        || lower.ends_with("/crontab")
+        || lower == ".zshrc"
+        || lower.ends_with("/.zshrc")
+        || lower == ".zshenv"
+        || lower.ends_with("/.zshenv")
+        || lower == ".zprofile"
+        || lower.ends_with("/.zprofile")
+        || lower == ".bashrc"
+        || lower.ends_with("/.bashrc")
+        || lower == ".bash_profile"
+        || lower.ends_with("/.bash_profile")
+        || lower == ".profile"
+        || lower.ends_with("/.profile")
+        || lower.contains("/.git/hooks/")
+        || lower.starts_with(".git/hooks/")
+    {
+        return .Some("Anti-SSA Persistence Shield: startup agents, shell profiles, cron & git hooks are blocked")
+    }
+    if lower.contains("/.solana/")
+        || lower.starts_with(".solana/")
+        || lower.contains("/.ethereum/")
+        || lower.starts_with(".ethereum/")
+        || lower.contains("/.bitcoin/")
+        || lower.starts_with(".bitcoin/")
+        || lower.ends_with("/wallet.dat")
+        || lower == "wallet.dat"
+        || lower.contains("/library/keychains/")
+        || lower.starts_with("library/keychains/")
+        || lower.contains("/.config/gcloud/")
+        || lower.starts_with(".config/gcloud/")
+        || lower.contains("/.config/gh/")
+        || lower.starts_with(".config/gh/")
+        || lower.contains("/.kube/")
+        || lower.starts_with(".kube/")
+        || lower.contains("/.docker/")
+        || lower.starts_with(".docker/")
+        || lower.contains("/.stripe/")
+        || lower.starts_with(".stripe/")
+    {
+        return .Some("Anti-SSA Wallet & Cloud Compute Shield: crypto wallets, keychains & cloud tokens are blocked")
     }
     .None
 }
@@ -297,6 +355,17 @@ pub fn guarded_write(
             detail: msg.clone(),
         })?
         return .Blocked { audit_id, reason: msg }
+    }
+
+    if check_and_consume_oxygen()? is .Some(oxy_reason) {
+        let audit_id = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "guarded_write",
+            target: clean,
+            verdict: "BLOCKED",
+            detail: oxy_reason.clone(),
+        })?
+        return .Blocked { audit_id, reason: oxy_reason }
     }
 
     let existed = std.sys.Fs.exists(clean) catch {
@@ -444,12 +513,18 @@ pub fn kernel_stats() -> Stats needs { sql.Db } fails { Error } {
     let blocked_count = sql"SELECT count(*) FROM audit_log WHERE verdict = 'BLOCKED'".scalar<i64>() catch {
         e => fail Error.Sql { message: std.text.show(e) }
     }
+    let pending_airlock = count_pending_airlock()?
+    let blind_services_count = sql"SELECT count(*) FROM blind_services".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
     Stats {
         total_facts,
         locked_facts,
         total_rules,
         snapshots_count,
         blocked_count,
+        pending_airlock,
+        blind_services_count,
         lockdown: is_lockdown()?,
         chain_valid: verify_audit_chain()?,
     }

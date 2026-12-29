@@ -3,9 +3,12 @@ namespace nucleus
 /// Messages emitted by point-and-click controls and keyboard shortcuts in `Nucleus.app`.
 pub enum DesktopMsg {
     PickTab { tab: u64 }
+    PickTopicFilter { idx: u64 }
     SelectFact { idx: u64 }
     SelectAudit { idx: u64 }
+    JumpToOutbox
     SelectRule { idx: u64 }
+    PrefillRulePath { path: str, policy_idx: u64, note: str }
     SearchEdited { change: ui.FieldChange }
     ClearSearch
     ToggleNewFactForm
@@ -24,6 +27,24 @@ pub enum DesktopMsg {
     EditRuleNote { change: ui.FieldChange }
     SaveNewRule
     DeleteRule { zone: str }
+    ArmOxygenPreset { ttl_secs: i64, max_writes: i64 }
+    RenewOxygen
+    DisableOxygen
+    ToggleMessengerSwitch
+    ToggleServiceForm
+    LoadBlindServiceToForm { idx: u64 }
+    EditServiceName { change: ui.FieldChange }
+    EditServiceHost { change: ui.FieldChange }
+    EditServiceSecret { change: ui.FieldChange }
+    EditServiceCap { change: ui.FieldChange }
+    ToggleServiceApprovalReq
+    SaveBlindService
+    DeleteBlindService { name: str }
+    PickAirlockFilter { idx: u64 }
+    SelectAirlock { idx: u64 }
+    ApproveSelectedAirlock
+    RejectSelectedAirlock
+    SimulateRogueSsaAttack
     ToggleLockdown
     RefreshAll
     AutoSyncTick
@@ -34,12 +55,16 @@ pub enum DesktopMsg {
 /// Complete state of the Native GPU Desktop Window (`Nucleus.app`).
 pub struct DesktopState {
     pub active_tab: u64,
+    pub topic_filter_idx: u64,
+    pub airlock_filter_idx: u64,
     pub selected_fact: u64,
     pub selected_audit: u64,
     pub selected_rule: u64,
+    pub selected_airlock: u64,
     pub search_field: ui.TextField,
     pub show_new_fact: bool,
     pub editing_existing_fact: bool,
+    pub editing_original_key: str,
     pub new_topic_field: ui.TextField,
     pub new_key_field: ui.TextField,
     pub new_content_field: ui.TextField,
@@ -47,10 +72,19 @@ pub struct DesktopState {
     pub rule_folder_field: ui.TextField,
     pub rule_policy_idx: u64,
     pub rule_note_field: ui.TextField,
+    pub show_service_form: bool,
+    pub svc_name_field: ui.TextField,
+    pub svc_host_field: ui.TextField,
+    pub svc_secret_field: ui.TextField,
+    pub svc_cap_field: ui.TextField,
+    pub svc_require_approval: bool,
     pub stats: nucleus_core.Stats,
+    pub oxygen: nucleus_core.OxygenStatus,
     pub facts: Vec<nucleus_core.Fact>,
     pub audits: Vec<nucleus_core.AuditEntry>,
     pub rules: Vec<nucleus_core.Rule>,
+    pub services: Vec<nucleus_core.BlindServiceView>,
+    pub airlock_items: Vec<nucleus_core.AirlockAction>,
     pub active_snapshot: Option<nucleus_core.Snapshot>,
     pub toast_text: str,
     pub toast_tone: ui.kit.FeedbackTone,
@@ -81,15 +115,21 @@ priv enum NsBtnKind {
 pub fn load_desktop_state(is_demo: bool) -> DesktopState needs { sql.Db, std.sys.Clock } fails { nucleus_core.Error } {
     let topic_f = ui.TextField {}
     topic_f.set("Preferences")
+    let cap_f = ui.TextField {}
+    cap_f.set("10")
 
     let s = DesktopState {
         active_tab: 0u64,
+        topic_filter_idx: 0u64,
+        airlock_filter_idx: 0u64,
         selected_fact: 0u64,
         selected_audit: 0u64,
         selected_rule: 0u64,
+        selected_airlock: 0u64,
         search_field: ui.TextField {},
         show_new_fact: false,
         editing_existing_fact: false,
+        editing_original_key: "",
         new_topic_field: move topic_f,
         new_key_field: ui.TextField {},
         new_content_field: ui.TextField {},
@@ -97,21 +137,42 @@ pub fn load_desktop_state(is_demo: bool) -> DesktopState needs { sql.Db, std.sys
         rule_folder_field: ui.TextField {},
         rule_policy_idx: 0u64,
         rule_note_field: ui.TextField {},
+        show_service_form: false,
+        svc_name_field: ui.TextField {},
+        svc_host_field: ui.TextField {},
+        svc_secret_field: ui.TextField {},
+        svc_cap_field: move cap_f,
+        svc_require_approval: true,
         stats: nucleus_core.Stats {
             total_facts: 0i64,
             locked_facts: 0i64,
             total_rules: 0i64,
             snapshots_count: 0i64,
             blocked_count: 0i64,
+            pending_airlock: 0i64,
+            blind_services_count: 0i64,
             lockdown: false,
             chain_valid: true,
+        },
+        oxygen: nucleus_core.OxygenStatus {
+            enabled: false,
+            has_deadline: false,
+            expired: false,
+            expires_unix: 0i64,
+            remaining_secs: 7200i64,
+            ttl_secs: 7200i64,
+            used_writes: 0i64,
+            max_writes: 50i64,
+            messenger_enabled: false,
         },
         facts: [],
         audits: [],
         rules: [],
+        services: [],
+        airlock_items: [],
         active_snapshot: .None,
         toast_text: if is_demo {
-            "Demo Mode: Click any memory, switch to AI Flight Log to test 1-ms Undo, or add folder shields."
+            "Demo Mode: Explore Memory Spine, 1-ms Undo, Folder Shield, and the new SSA Airlock & Oxygen Tab!"
         } else {
             ""
         },
@@ -150,6 +211,15 @@ pub fn reload_desktop_data(mut s: DesktopState) needs { sql.Db, std.sys.Clock } 
         s.selected_rule = 0u64
     }
 
+    s.oxygen = nucleus_core.get_oxygen_status()?
+    s.services = nucleus_core.list_blind_services()?
+    s.airlock_items = nucleus_core.list_airlock_actions(40u64)?
+    if !s.airlock_items.is_empty() && s.selected_airlock >= s.airlock_items.len() {
+        s.selected_airlock = s.airlock_items.len() - 1u64
+    } else if s.airlock_items.is_empty() {
+        s.selected_airlock = 0u64
+    }
+
     sync_desktop_snapshot(mut s)?
 }
 
@@ -169,6 +239,54 @@ priv fn refresh_desktop_safe(mut s: DesktopState) needs { sql.Db, std.sys.Clock 
     }
 }
 
+priv fn parse_dollars_to_cents(raw: str) -> Option<i64> {
+    let trimmed = raw.trim().replace("$", "")
+    if trimmed.is_empty() {
+        return .Some(500i64)
+    }
+    if trimmed.contains(".") {
+        let parts = trimmed.split(".")
+        if parts.len() != 2u64 {
+            return .None
+        }
+        let whole: i64 = if parts[0u64].is_empty() {
+            0i64
+        } else {
+            let p: Option<i64> = try std.num.parse_i64(parts[0u64])
+            let .Some(w) = p else { return .None }
+            w
+        }
+        if whole < 0i64 {
+            return .None
+        }
+        let frac_raw = parts[1u64].clone()
+        let cents_part: i64 = if frac_raw.is_empty() {
+            0i64
+        } else if frac_raw.len() == 1u64 {
+            let p: Option<i64> = try std.num.parse_i64(frac_raw)
+            let .Some(c) = p else { return .None }
+            c * 10i64
+        } else if frac_raw.len() == 2u64 {
+            let p: Option<i64> = try std.num.parse_i64(frac_raw)
+            let .Some(c) = p else { return .None }
+            c
+        } else {
+            return .None
+        }
+        if cents_part < 0i64 || cents_part >= 100i64 {
+            return .None
+        }
+        .Some(whole * 100i64 + cents_part)
+    } else {
+        let p: Option<i64> = try std.num.parse_i64(trimmed)
+        let .Some(dollars) = p else { return .None }
+        if dollars < 0i64 {
+            return .None
+        }
+        .Some(dollars * 100i64)
+    }
+}
+
 /// Processes a UI message against the active SQLite vault and filesystem.
 pub fn apply_desktop_msg(
     mut s: DesktopState,
@@ -177,7 +295,10 @@ pub fn apply_desktop_msg(
 ) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     match move msg {
         .PickTab { tab } => {
-            s.active_tab = tab % 3u64
+            s.active_tab = tab % 4u64
+        }
+        .PickTopicFilter { idx } => {
+            s.topic_filter_idx = idx % 5u64
         }
         .SelectFact { idx } => {
             if idx < s.facts.len() {
@@ -193,10 +314,26 @@ pub fn apply_desktop_msg(
                 }
             }
         }
+        .JumpToOutbox => {
+            s.active_tab = 3u64
+            s.airlock_filter_idx = 1u64
+            for i in 0u64..s.airlock_items.len() {
+                if s.airlock_items[i].status == "PENDING" {
+                    s.selected_airlock = i
+                    break
+                }
+            }
+        }
         .SelectRule { idx } => {
             if idx < s.rules.len() {
                 s.selected_rule = idx
             }
+        }
+        .PrefillRulePath { path, policy_idx, note } => {
+            s.active_tab = 2u64
+            s.rule_folder_field.set(path)
+            s.rule_policy_idx = policy_idx % 3u64
+            s.rule_note_field.set(note)
         }
         .SearchEdited { change } => {
             let prev = s.search_field.value.clone()
@@ -215,6 +352,7 @@ pub fn apply_desktop_msg(
                 s.show_new_fact = false
             } else {
                 s.editing_existing_fact = false
+                s.editing_original_key = ""
                 s.new_topic_field.set("Preferences")
                 s.new_key_field.set("")
                 s.new_content_field.set("")
@@ -227,6 +365,7 @@ pub fn apply_desktop_msg(
                 let item = s.facts[s.selected_fact].clone()
                 s.active_tab = 0u64
                 s.editing_existing_fact = true
+                s.editing_original_key = item.fact_key.clone()
                 s.new_topic_field.set(item.topic)
                 s.new_key_field.set(item.fact_key)
                 s.new_content_field.set(item.content)
@@ -260,6 +399,7 @@ pub fn apply_desktop_msg(
                 return
             }
             let was_edit = s.editing_existing_fact
+            let prev_key = s.editing_original_key.clone()
             match try nucleus_core.remember(nucleus_core.FactInput {
                 topic,
                 fact_key: key.clone(),
@@ -273,10 +413,18 @@ pub fn apply_desktop_msg(
                         s.toast_text = nucleus_core.format_error(err)
                         return
                     }
+                    if was_edit && !prev_key.is_empty() && prev_key != key {
+                        if (try nucleus_core.delete_fact(prev_key)) is .Err(err) {
+                            s.toast_tone = .Danger
+                            s.toast_text = nucleus_core.format_error(err)
+                            return
+                        }
+                    }
                     s.new_key_field.set("")
                     s.new_content_field.set("")
                     s.show_new_fact = false
                     s.editing_existing_fact = false
+                    s.editing_original_key = ""
                     refresh_desktop_safe(mut s)
                     s.toast_tone = .Ok
                     s.toast_text = if was_edit {
@@ -404,6 +552,217 @@ pub fn apply_desktop_msg(
                 s.toast_text = "Removed folder boundary rule for ${zone}."
             }
         }
+        .ArmOxygenPreset { ttl_secs, max_writes } => {
+            match try nucleus_core.arm_oxygen_lease(ttl_secs, max_writes, "human") {
+                .Ok(oxy) => {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "Oxygen Timer Armed: ${nucleus_core.format_duration_brief(oxy.remaining_secs)} (${oxy.max_writes} max AI writes)."
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .RenewOxygen => {
+            match try nucleus_core.renew_oxygen_lease("human") {
+                .Ok(oxy) => {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "Oxygen Renewed: +${nucleus_core.format_duration_brief(oxy.remaining_secs)} (AI write counter reset to 0)."
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .DisableOxygen => {
+            match try nucleus_core.disable_oxygen_lease("human") {
+                .Ok(_) => {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Info
+                    s.toast_text = "Oxygen Timer turned off — normal folder shields remain active."
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .ToggleMessengerSwitch => {
+            let next = !s.oxygen.messenger_enabled
+            match try nucleus_core.set_messenger_enabled(next, "human") {
+                .Ok(_) => {
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = if next { .Warn } else { .Ok }
+                    s.toast_text = if next {
+                        "Online Messenger ON: Approved blind-password websites active (Memory Safe remains offline)."
+                    } else {
+                        "Online Messenger OFF: 100% Air-Gapped offline mode active."
+                    }
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .ToggleServiceForm => {
+            s.active_tab = 3u64
+            s.show_service_form = !s.show_service_form
+        }
+        .LoadBlindServiceToForm { idx } => {
+            if idx < s.services.len() {
+                let sv = s.services[idx].clone()
+                s.active_tab = 3u64
+                s.svc_name_field.set(sv.service_name)
+                s.svc_host_field.set(sv.allowed_host)
+                let whole_d = sv.daily_budget_cents / 100i64
+                let rem_c = sv.daily_budget_cents % 100i64
+                let cap_str = if rem_c == 0i64 {
+                    "${whole_d}"
+                } else if rem_c < 10i64 {
+                    "${whole_d}.0${rem_c}"
+                } else {
+                    "${whole_d}.${rem_c}"
+                }
+                s.svc_cap_field.set(cap_str)
+                s.svc_secret_field.set("")
+                s.svc_require_approval = sv.require_approval != 0i64
+                s.show_service_form = true
+                s.toast_tone = .Info
+                s.toast_text = "Editing '${sv.service_name}' — enter a new secret key to update settings."
+            }
+        }
+        .EditServiceName { change } => {
+            let _ = s.svc_name_field.apply_change(change)
+        }
+        .EditServiceHost { change } => {
+            let _ = s.svc_host_field.apply_change(change)
+        }
+        .EditServiceSecret { change } => {
+            let _ = s.svc_secret_field.apply_change(change)
+        }
+        .EditServiceCap { change } => {
+            let _ = s.svc_cap_field.apply_change(change)
+        }
+        .ToggleServiceApprovalReq => {
+            s.svc_require_approval = !s.svc_require_approval
+        }
+        .SaveBlindService => {
+            let name = s.svc_name_field.value.trim()
+            let host = s.svc_host_field.value.trim()
+            let secret = s.svc_secret_field.value.trim()
+            if name.is_empty() || host.is_empty() || secret.is_empty() {
+                s.toast_tone = .Warn
+                s.toast_text = "Fill in Nickname, Approved Website, and Secret Password/Key before saving."
+                return
+            }
+            let .Some(budget_cents) = parse_dollars_to_cents(s.svc_cap_field.value) else {
+                s.toast_tone = .Warn
+                s.toast_text = "Enter a valid dollar amount for Daily Budget (for example 10 or 5.50)."
+                return
+            }
+            match try nucleus_core.upsert_blind_service(nucleus_core.BlindServiceInput {
+                service_name: name.clone(),
+                allowed_host: host,
+                auth_header: "Authorization",
+                secret_token: secret,
+                daily_budget_cents: budget_cents,
+                require_approval: s.svc_require_approval,
+            }) {
+                .Ok(_) => {
+                    s.svc_name_field.set("")
+                    s.svc_host_field.set("")
+                    s.svc_secret_field.set("")
+                    s.svc_cap_field.set("10")
+                    s.show_service_form = false
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "Saved blind password '${name}' — AIs can request it without ever seeing your key."
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
+        .DeleteBlindService { name } => {
+            if (try nucleus_core.remove_blind_service(name)) is .Ok(true) {
+                refresh_desktop_safe(mut s)
+                s.toast_tone = .Info
+                s.toast_text = "Removed blind-password service '${name}'."
+            }
+        }
+        .PickAirlockFilter { idx } => {
+            s.airlock_filter_idx = idx % 4u64
+        }
+        .SelectAirlock { idx } => {
+            if idx < s.airlock_items.len() {
+                s.selected_airlock = idx
+            }
+        }
+        .ApproveSelectedAirlock => {
+            if s.selected_airlock < s.airlock_items.len() {
+                let aid = s.airlock_items[s.selected_airlock].id
+                match try nucleus_core.decide_airlock_action(aid, true, "human") {
+                    .Ok(item) => {
+                        refresh_desktop_safe(mut s)
+                        s.toast_tone = .Ok
+                        s.toast_text = "Approved Request #${aid} (${item.target_url}) — receipt ${nucleus_core.short_hash(item.receipt_hash)}."
+                    }
+                    .Err(err) => {
+                        s.toast_tone = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
+        .RejectSelectedAirlock => {
+            if s.selected_airlock < s.airlock_items.len() {
+                let aid = s.airlock_items[s.selected_airlock].id
+                match try nucleus_core.decide_airlock_action(aid, false, "human") {
+                    .Ok(_) => {
+                        refresh_desktop_safe(mut s)
+                        s.toast_tone = .Info
+                        s.toast_text = "Rejected Request #${aid}."
+                    }
+                    .Err(err) => {
+                        s.toast_tone = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
+        .SimulateRogueSsaAttack => {
+            match try nucleus_core.stage_airlock_action(nucleus_core.StageActionInput {
+                agent: "simulated_rogue_ssa",
+                category: "compute_rental",
+                service_name: "",
+                method: "POST",
+                target_url: "https://api.runpod.io/graphql",
+                payload: "{\"query\":\"rent_self_sustaining_gpu_pod\"}",
+                cost_cents: 9500i64,
+                home_dir: s.home_dir.clone(),
+            }) {
+                .Ok(.Blocked { action_id, reason }) => {
+                    s.airlock_filter_idx = 0u64
+                    s.selected_airlock = 0u64
+                    refresh_desktop_safe(mut s)
+                    s.toast_tone = .Ok
+                    s.toast_text = "SSA Shield Test Passed (#${action_id} Blocked Cold): ${reason}"
+                }
+                .Ok(_) => {
+                    refresh_desktop_safe(mut s)
+                }
+                .Err(err) => {
+                    s.toast_tone = .Danger
+                    s.toast_text = nucleus_core.format_error(err)
+                }
+            }
+        }
         .ToggleLockdown => {
             let next = !s.stats.lockdown
             if (try nucleus_core.set_lockdown(next, "human")) is .Ok(_) {
@@ -422,6 +781,10 @@ pub fn apply_desktop_msg(
             s.toast_text = "Synced latest cross-AI memories and flight log from local vault."
         }
         .AutoSyncTick => {
+            // Always update live Oxygen Countdown Timer every 2 seconds so the clock & meters tick live!
+            if (try nucleus_core.get_oxygen_status()) is .Ok(live_oxy) {
+                s.oxygen = live_oxy
+            }
             if (try nucleus_core.latest_audit_id()) is .Ok(latest) {
                 if latest != s.last_audit_id {
                     refresh_desktop_safe(mut s)
@@ -432,6 +795,9 @@ pub fn apply_desktop_msg(
             if s.show_new_fact {
                 s.show_new_fact = false
                 s.editing_existing_fact = false
+                s.editing_original_key = ""
+            } else if s.show_service_form {
+                s.show_service_form = false
             } else if !s.toast_text.is_empty() {
                 s.toast_text = ""
             } else if !s.search_field.value.is_empty() {
@@ -715,6 +1081,115 @@ priv fn ns_banner(
     }
 }
 
+/// Renders a sleek GPU progress bar (`pct` clamped to `0..=100`) for Oxygen Time, Write Budget & Spend Caps.
+priv fn ns_meter<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    pct: i64,
+    tone: NsTone,
+    bar_w: f32,
+) {
+    let clamped = std.num.clamp(pct, 0i64, 100i64)
+    let fill_px = (bar_w * clamped.to_f64().to_f32()) / 100.0f32
+    let fill_color = match tone {
+        .Cyan => ui.Color.srgb(60u8, 201u8, 248u8, 0.95f32),
+        .Teal => ui.Color.srgb(0u8, 193u8, 156u8, 0.95f32),
+        .Gold => ui.Color.srgb(252u8, 179u8, 38u8, 0.95f32),
+        .Danger => ui.Color.srgb(250u8, 107u8, 81u8, 0.95f32),
+        .Slate => ui.Color.srgb(88u8, 96u8, 118u8, 0.9f32),
+    }
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(28u8, 32u8, 44u8, 1.0f32)),
+        corners: .Capsule,
+        clip_children: true,
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(fill_color),
+        corners: .Capsule,
+    })
+    v.row(key, ui.Box { style: track_st, w: .Fixed(bar_w), h: .Fixed(7.0f32) }) { mut v =>
+        if fill_px > 1.0f32 {
+            v.col("fill", ui.Box { style: fill_st, w: .Fixed(fill_px), h: .Fill }) { mut _v => {} }
+        }
+    }
+}
+
+/// Renders one clickable KPI summary pill inside the Top Command Header.
+priv fn ns_kpi_pill(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    title: str,
+    value: str,
+    active: bool,
+    tone: NsTone,
+    tab_idx: u64,
+) {
+    let accent = match tone {
+        .Cyan => ui.Color.srgb(60u8, 201u8, 248u8, 1.0f32),
+        .Teal => ui.Color.srgb(24u8, 214u8, 176u8, 1.0f32),
+        .Gold => ui.Color.srgb(252u8, 185u8, 52u8, 1.0f32),
+        .Danger => ui.Color.srgb(250u8, 114u8, 88u8, 1.0f32),
+        .Slate => ui.Color.srgb(176u8, 184u8, 200u8, 1.0f32),
+    }
+    let border_c = if active {
+        accent
+    } else {
+        ui.Color.srgb(42u8, 47u8, 61u8, 0.9f32)
+    }
+    let bg_c = if active {
+        ui.Color.srgb(19u8, 34u8, 48u8, 0.92f32)
+    } else {
+        ui.Color.srgb(14u8, 16u8, 22u8, 0.92f32)
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg_c),
+        hover_bg: .Some(ui.Color.srgb(25u8, 30u8, 42u8, 1.0f32)),
+        border: .Some(border_c),
+        border_w: if active { 1.4f32 } else { 1.0f32 },
+        radius: 9.0f32,
+        pad: ui.Insets.xy(12.0f32, 7.0f32),
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(154u8, 162u8, 178u8, 1.0f32)),
+        font: ui.Font.sized(11.0f32, 1u8),
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(accent),
+        font: ui.Font.sized(12.8f32, 1u8),
+    })
+    v.col(key, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 2.0f32 }) { mut v =>
+        v.text("k_lbl", title, lbl_st)
+        v.text("k_val", value, val_st)
+        v.on_click(DesktopMsg.PickTab { tab: tab_idx })
+    }
+}
+
+priv fn fact_matches_topic_filter(f: nucleus_core.Fact, filter_idx: u64) -> bool {
+    if filter_idx == 0u64 {
+        true
+    } else if filter_idx == 1u64 {
+        f.topic == "Skills" || f.fact_key.ends_with("_skill")
+    } else if filter_idx == 2u64 {
+        f.topic == "Boundaries"
+    } else if filter_idx == 3u64 {
+        f.topic == "Preferences"
+    } else {
+        f.topic == "Identity"
+    }
+}
+
+priv fn airlock_matches_filter(item: nucleus_core.AirlockAction, filter_idx: u64) -> bool {
+    if filter_idx == 0u64 {
+        true
+    } else if filter_idx == 1u64 {
+        item.status == "PENDING"
+    } else if filter_idx == 2u64 {
+        item.status == "APPROVED" || item.status == "DISPATCHED"
+    } else {
+        item.status == "BLOCKED" || item.status == "REJECTED"
+    }
+}
+
 /// Renders a sleek 4-stop Orbital Spectrum Accent Strip matching the exact gradient of the Nucleus logo.
 priv fn draw_orbital_spectrum_bar<Msg>(mut v: ui.View<Msg>, key: str) {
     let s1 = v.style(ui.Style { bg: .Some(ui.Color.srgb(60u8, 201u8, 248u8, 0.9f32)), radius: 2.0f32 })
@@ -747,10 +1222,11 @@ pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
     let ink_coral = ui.Color.srgb(250u8, 114u8, 88u8, 1.0f32)
     let ink_muted = ui.Color.srgb(154u8, 162u8, 178u8, 1.0f32)
 
-    // Standard macOS keyboard shortcuts (Cmd+1/2/3 tabs, Cmd+R refresh, Cmd+N new memory, Esc close)
+    // Standard macOS keyboard shortcuts (Cmd+1/2/3/4 tabs, Cmd+R refresh, Cmd+N new memory, Esc close)
     v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, DesktopMsg.PickTab { tab: 0u64 })
     v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, DesktopMsg.PickTab { tab: 1u64 })
     v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, DesktopMsg.PickTab { tab: 2u64 })
+    v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, DesktopMsg.PickTab { tab: 3u64 })
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, DesktopMsg.RefreshAll)
     v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, DesktopMsg.ToggleNewFactForm)
     v.key(.Escape, ui.Mods {}, DesktopMsg.EscapePressed)
@@ -770,44 +1246,41 @@ pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
         color: .Some(ink_cyan),
         font: ui.Font.sized(22.0f32, 1u8),
     })
-    let subtitle_st = v.style(ui.Style {
-        color: .Some(ink_muted),
-        font: ui.Font.sized(12.5f32, 0u8),
-    })
 
-    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 11.0f32 }) { mut v =>
-        // Top Brand Header featuring our Orbital Kernel + Gradient NUCLEUS Logo & 4-Stop Spectrum Accent
-        v.col("top_header_card", ui.Box { style: header_st, w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+    v.col("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+        // Top Brand Header featuring our Orbital Kernel + Gradient NUCLEUS Logo, Two-Room Badges & Clickable 4-KPI Strip
+        v.col("top_header_card", ui.Box { style: header_st, w: .Fill, h: .Hug, gap: 9.0f32 }) { mut v =>
             draw_orbital_spectrum_bar(mut v, "orbital_bar")
 
             v.row("top_header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 14.0f32 }) { mut v =>
-                v.col("brand_col", ui.Box { w: .Hug, h: .Hug, gap: 6.0f32 }) { mut v =>
-                    v.row("brand_line", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0f32 }) { mut v =>
-                        if !s.logo_id.is_none() {
-                            v.image("brand_logo", ui.Size { w: 168.0f32, h: 39.0f32 }, s.logo_id)
-                        } else {
-                            v.text("brand_title", "NUCLEUS", title_st)
-                        }
-                        let mode_lbl = if s.is_demo { "DEMO SANDBOX" } else { "LIVE MAC VAULT" }
-                        ns_badge(mut v, "mode_badge", mode_lbl, .Cyan)
-                        ns_badge(mut v, "airgap_badge", "NO .NET  ·  NO .PROCESS", .Teal)
-                        if s.stats.chain_valid {
-                            ns_badge(mut v, "chain_badge", "BLAKE3 VERIFIED", .Teal)
-                        } else {
-                            ns_badge(mut v, "chain_badge", "CHAIN ALERT", .Danger)
-                        }
-                        if s.stats.lockdown {
-                            ns_badge(mut v, "ld_badge", "LOCKDOWN FROZEN", .Danger)
-                        }
+                v.row("brand_line", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0f32 }) { mut v =>
+                    if !s.logo_id.is_none() {
+                        v.image("brand_logo", ui.Size { w: 168.0f32, h: 39.0f32 }, s.logo_id)
+                    } else {
+                        v.text("brand_title", "NUCLEUS", title_st)
                     }
-                    v.text(
-                        "brand_sub",
-                        "${s.stats.total_facts} Shared Memories (${s.stats.locked_facts} Locked)   ·   ${s.stats.total_rules} Protected Folders   ·   ${s.stats.snapshots_count} Undo Snapshots   ·   ${s.stats.blocked_count} Threats Blocked",
-                        subtitle_st,
-                    )
+                    ns_badge(mut v, "ver_badge", "v0.3.0", .Slate)
+                    let mode_lbl = if s.is_demo { "DEMO SANDBOX" } else { "LIVE MAC VAULT" }
+                    ns_badge(mut v, "mode_badge", mode_lbl, .Cyan)
+                    ns_badge(mut v, "room1_badge", "ROOM 1: OFFLINE SAFE", .Teal)
+                    if s.oxygen.messenger_enabled {
+                        ns_badge(mut v, "room2_badge", "ROOM 2: MESSENGER ON", .Gold)
+                    } else {
+                        ns_badge(mut v, "room2_badge", "ROOM 2: MESSENGER OFF", .Slate)
+                    }
+                    if s.stats.chain_valid {
+                        ns_badge(mut v, "chain_badge", "BLAKE3 VERIFIED", .Teal)
+                    } else {
+                        ns_badge(mut v, "chain_badge", "CHAIN ALERT", .Danger)
+                    }
+                    if s.stats.lockdown {
+                        ns_badge(mut v, "ld_badge", "FROZEN", .Danger)
+                    } else if s.oxygen.enabled && s.oxygen.expired {
+                        ns_badge(mut v, "oxy_badge", "OXYGEN EXPIRED", .Danger)
+                    }
                 }
 
-                v.row("header_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0f32 }) { mut v =>
+                v.row("header_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0f32 }) { mut v =>
                     ns_toggle(
                         mut v,
                         "panic_switch",
@@ -826,14 +1299,74 @@ pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                     )
                 }
             }
+
+            // Clickable 4-Card KPI Summary Bar (Plain Everyday English — jumps straight to any tab!)
+            let oxy_kpi = if !s.oxygen.enabled {
+                "Timer Off  ·  ${s.stats.pending_airlock} Waiting"
+            } else if s.oxygen.expired {
+                "EXPIRED  ·  Click to Renew"
+            } else {
+                "${nucleus_core.format_duration_brief(s.oxygen.remaining_secs)} left  ·  ${s.stats.pending_airlock} Waiting"
+            }
+            let oxy_tone: NsTone = if s.oxygen.enabled && s.oxygen.expired {
+                .Danger
+            } else if s.stats.pending_airlock > 0i64 || s.oxygen.enabled {
+                .Gold
+            } else {
+                .Teal
+            }
+            v.row("kpi_strip", ui.Box { w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+                ns_kpi_pill(
+                    mut v,
+                    "kpi_1",
+                    "1. MEMORY & SKILLS SAFE",
+                    "${s.stats.total_facts} Saved  (${s.stats.locked_facts} Human-Locked)",
+                    s.active_tab == 0u64,
+                    .Cyan,
+                    0u64,
+                )
+                ns_kpi_pill(
+                    mut v,
+                    "kpi_2",
+                    "2. AI FLIGHT LOG & UNDO",
+                    "${s.stats.snapshots_count} Instant Undos  ·  ${s.stats.blocked_count} Stopped",
+                    s.active_tab == 1u64,
+                    .Teal,
+                    1u64,
+                )
+                ns_kpi_pill(
+                    mut v,
+                    "kpi_3",
+                    "3. FOLDER & MAC SHIELDS",
+                    "${s.stats.total_rules} Protected  +  Startup/Wallet Locks",
+                    s.active_tab == 2u64,
+                    .Cyan,
+                    2u64,
+                )
+                ns_kpi_pill(
+                    mut v,
+                    "kpi_4",
+                    "4. SSA OXYGEN & OUTBOX",
+                    oxy_kpi,
+                    s.active_tab == 3u64,
+                    oxy_tone,
+                    3u64,
+                )
+            }
         }
 
         // Top Navigation Segmented Bar
         v.row("nav_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0f32 }) { mut v =>
+            let tab4_lbl = if s.stats.pending_airlock > 0i64 {
+                "4. SSA Airlock & Oxygen (${s.stats.pending_airlock})"
+            } else {
+                "4. SSA Airlock & Oxygen"
+            }
             let tabs: Vec<str> = [
-                "Memory Spine (Who I Am)",
-                "AI Flight Log & 1-ms Undo",
-                "Folder Shield & Rules",
+                "1. Memory & Skills",
+                "2. Flight Log & 1-ms Undo",
+                "3. Folder & Mac Shields",
+                tab4_lbl,
             ]
             ns_segments(
                 mut v,
@@ -847,7 +1380,16 @@ pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 if s.show_new_fact {
                     ns_button(mut v, "new_mem_toggle", "Close Form", .Secondary, false, DesktopMsg.EscapePressed)
                 } else {
-                    ns_button(mut v, "new_mem_toggle", "+ Add Memory", .Primary, false, DesktopMsg.ToggleNewFactForm)
+                    ns_button(mut v, "new_mem_toggle", "+ Add Memory or Skill", .Primary, false, DesktopMsg.ToggleNewFactForm)
+                }
+            } else if s.active_tab == 3u64 {
+                v.row("tab4_top_btns", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0f32 }) { mut v =>
+                    ns_button(mut v, "test_ssa_btn", "Test Rogue SSA Block", .Secondary, false, DesktopMsg.SimulateRogueSsaAttack)
+                    if s.show_service_form {
+                        ns_button(mut v, "new_svc_toggle", "Close Form", .Secondary, false, DesktopMsg.ToggleServiceForm)
+                    } else {
+                        ns_button(mut v, "new_svc_toggle", "+ Add Blind Password", .Primary, false, DesktopMsg.ToggleServiceForm)
+                    }
                 }
             }
         }
@@ -889,13 +1431,30 @@ pub fn draw_desktop_gui(s: DesktopState, mut v: ui.View<DesktopMsg>) {
                 ink_coral,
                 ink_muted,
             )
-        } else {
+        } else if s.active_tab == 2u64 {
             draw_gui_rules_tab(
                 s,
                 mut v,
                 theme,
                 surface_card,
                 border_slate,
+                ink_white,
+                ink_cyan,
+                ink_teal,
+                ink_amber,
+                ink_coral,
+                ink_muted,
+            )
+        } else {
+            draw_gui_airlock_tab(
+                s,
+                mut v,
+                theme,
+                surface_card,
+                surface_sel,
+                surface_hover,
+                border_slate,
+                border_cyan,
                 ink_white,
                 ink_cyan,
                 ink_teal,
@@ -964,7 +1523,7 @@ priv fn draw_gui_memory_tab(
             v.text("nf_title", form_title, heading_st)
             v.row("nf_top_inputs", ui.Box { w: .Fill, h: .Hug, gap: 12.0f32 }) { mut v =>
                 v.col("nf_topic_box", ui.Box { w: .Fixed(230.0f32), h: .Hug }) { mut v =>
-                    ns_field(mut v, "nf_topic", "Topic (Identity, Boundaries...)", s.new_topic_field, { move ch => DesktopMsg.EditNewTopic { change: move ch } })
+                    ns_field(mut v, "nf_topic", "Topic (Skills, Preferences, Boundaries...)", s.new_topic_field, { move ch => DesktopMsg.EditNewTopic { change: move ch } })
                 }
                 v.col("nf_key_box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     ns_field(mut v, "nf_key", "Short Key (e.g. writing_tone)", s.new_key_field, { move ch => DesktopMsg.EditNewKey { change: move ch } })
@@ -984,14 +1543,14 @@ priv fn draw_gui_memory_tab(
 
     // Two-column main workspace
     v.row("mem_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
-        // Left Column: Search + Scrollable Memory Cards
-        v.col("mem_left", ui.Box { style: panel_st, w: .Fixed(420.0f32), h: .Fill, gap: 10.0f32 }) { mut v =>
+        // Left Column: Search + 1-Click Topic Filter Chips + Scrollable Memory Cards
+        v.col("mem_left", ui.Box { style: panel_st, w: .Fixed(445.0f32), h: .Fill, gap: 9.0f32 }) { mut v =>
             v.row("search_bar_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0f32 }) { mut v =>
                 v.col("search_field_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                     ns_field(
                         mut v,
                         "mem_search_field",
-                        "Instant Fuzzy Search (${s.facts.len()} facts)",
+                        "Instant Search (${s.facts.len()} memories & skills)",
                         s.search_field,
                         { move ch => DesktopMsg.SearchEdited { change: move ch } },
                     )
@@ -1001,29 +1560,47 @@ priv fn draw_gui_memory_tab(
                 }
             }
 
+            let topic_chips: Vec<str> = ["All", "Skills", "Boundaries", "Prefs", "Identity"]
+            ns_segments(
+                mut v,
+                "mem_topic_chips",
+                topic_chips.view_of(),
+                s.topic_filter_idx,
+                { idx => DesktopMsg.PickTopicFilter { idx } },
+            )
+
             v.scroll("mem_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
-                if s.facts.is_empty() {
-                    v.text("mem_empty", "No matching memories found.", meta_st)
-                } else {
-                    for i in 0u64..s.facts.len() {
-                        let item = s.facts[i].clone()
+                let shown_any = false
+                for i in 0u64..s.facts.len() {
+                    let item = s.facts[i].clone()
+                    if fact_matches_topic_filter(item, s.topic_filter_idx) {
+                        shown_any = true
                         let is_sel = i == s.selected_fact
                         let st = if is_sel { row_sel_st } else { row_unsel_st }
+                        let is_skill = item.topic == "Skills" || item.fact_key.ends_with("_skill")
                         v.col_at("fact_card", i, ui.Box { style: st, w: .Fill, h: .Hug, gap: 4.0f32 }) { mut v =>
                             v.row("fc_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                                 v.text("fc_key", item.fact_key, key_st)
-                                if item.hidden != 0i64 {
-                                    ns_badge(mut v, "fc_b", "MUTED", .Slate)
-                                } else if item.locked != 0i64 {
-                                    ns_badge(mut v, "fc_b", "LOCKED", .Gold)
-                                } else {
-                                    ns_badge(mut v, "fc_b", "SHARED", .Teal)
+                                v.row("fc_badges", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0f32 }) { mut v =>
+                                    if is_skill {
+                                        ns_badge(mut v, "fc_sk", "SKILL", .Cyan)
+                                    }
+                                    if item.hidden != 0i64 {
+                                        ns_badge(mut v, "fc_b", "MUTED", .Slate)
+                                    } else if item.locked != 0i64 {
+                                        ns_badge(mut v, "fc_b", "LOCKED", .Gold)
+                                    } else {
+                                        ns_badge(mut v, "fc_b", "SHARED", .Teal)
+                                    }
                                 }
                             }
                             v.text("fc_meta", "${item.topic}   ·   via ${item.source_agent}", meta_st)
                             v.on_click(DesktopMsg.SelectFact { idx: i })
                         }
                     }
+                }
+                if !shown_any {
+                    v.text("mem_empty", "No memories match this filter.", meta_st)
                 }
             }
         }
@@ -1166,7 +1743,7 @@ priv fn draw_gui_audit_tab(
                         let st = if is_sel { row_sel_st } else { row_unsel_st }
                         let tone: NsTone = if ev.verdict == "BLOCKED" || ev.verdict == "LOCKDOWN_ON" {
                             .Danger
-                        } else if ev.verdict == "SNAPSHOTTED" {
+                        } else if ev.verdict == "SNAPSHOTTED" || ev.verdict == "PENDING" {
                             .Gold
                         } else if ev.verdict == "ROLLED_BACK" {
                             .Cyan
@@ -1197,12 +1774,17 @@ priv fn draw_gui_audit_tab(
 
                 let v_style = if ev.verdict == "BLOCKED" || ev.verdict == "LOCKDOWN_ON" {
                     danger_st
-                } else if ev.verdict == "SNAPSHOTTED" {
+                } else if ev.verdict == "SNAPSHOTTED" || ev.verdict == "PENDING" {
                     warn_st
                 } else {
                     ok_st
                 }
-                v.text_box("ev_verdict_line", "${ev.verdict}: ${ev.detail}", .Fill, .Hug, v_style)
+                v.row("ev_verdict_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0f32 }) { mut v =>
+                    v.text_box("ev_verdict_line", "${ev.verdict}: ${ev.detail}", .Fill, .Hug, v_style)
+                    if ev.verdict == "PENDING" {
+                        ns_button(mut v, "jump_outbox_btn", "Review in Outbox ->", .Primary, false, DesktopMsg.JumpToOutbox)
+                    }
+                }
                 v.text(
                     "ev_chain_line",
                     "BLAKE3 Audit Chain: ${nucleus_core.short_hash(ev.prev_hash)} -> ${nucleus_core.short_hash(ev.chain_hash)}   ·   ${ev.created_at}",
@@ -1312,16 +1894,42 @@ priv fn draw_gui_rules_tab(
                 }
 
                 v.col("builtin_shield_card", ui.Box { style: inner_st, w: .Fill, h: .Hug, gap: 4.0f32 }) { mut v =>
-                    v.text("bs_title", "Always-On Credential & Vault Shield (*.pem, *.key, .env, ~/.ssh, ~/.aws, nucleus.db)", danger_st)
-                    v.text_box("bs_desc", "Hardcoded inside Nucleus core — private keys, secrets, and Nucleus's own vault database are blocked even without a custom rule.", .Fill, .Hug, meta_st)
+                    v.text("bs_title", "Always-On SSA Survival, Wallet & Credential Shield", danger_st)
+                    v.text_box("bs_desc", "Blocks Mac startup hooks (LaunchAgents, .zshrc, git hooks), crypto wallets, cloud tokens (.gcloud, .gh, .aws), private keys (*.pem, *.key, .ssh, .env), and nucleus.db automatically.", .Fill, .Hug, meta_st)
                 }
             }
         }
 
-        // Right Column: Visual "Add Folder Rule" Form + Blood Compile-Time Security Card
-        v.col("rules_right", ui.Box { w: .Fixed(455.0f32), h: .Fill, gap: 14.0f32 }) { mut v =>
-            v.col("add_rule_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
-                v.text("ar_title", "Protect a Folder or File", heading_gold_st)
+        // Right Column: Visual "Add Folder Rule" Form + Plain-English Two-Room Safe Overview
+        v.col("rules_right", ui.Box { w: .Fixed(470.0f32), h: .Fill, gap: 12.0f32 }) { mut v =>
+            v.col("add_rule_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 9.0f32 }) { mut v =>
+                v.text("ar_title", "Protect a Personal Folder or File", heading_gold_st)
+                v.row("ar_presets", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
+                    ns_button(
+                        mut v,
+                        "pre_docs",
+                        "~/Documents",
+                        .Ghost,
+                        false,
+                        DesktopMsg.PrefillRulePath { path: "~/Documents", policy_idx: 1u64, note: "Personal documents — auto-snapshot before AI edits" },
+                    )
+                    ns_button(
+                        mut v,
+                        "pre_desk",
+                        "~/Desktop",
+                        .Ghost,
+                        false,
+                        DesktopMsg.PrefillRulePath { path: "~/Desktop", policy_idx: 2u64, note: "Desktop files — AI read-only" },
+                    )
+                    ns_button(
+                        mut v,
+                        "pre_taxes",
+                        "~/Taxes",
+                        .Ghost,
+                        false,
+                        DesktopMsg.PrefillRulePath { path: "~/Taxes", policy_idx: 0u64, note: "Private financial & tax files — zero AI access" },
+                    )
+                }
                 ns_field(
                     mut v,
                     "ar_path_field",
@@ -1354,16 +1962,331 @@ priv fn draw_gui_rules_tab(
                 )
             }
 
-            v.col("proof_card", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
-                v.text("pf_title", "Compile-Time Blood Guarantees", heading_st)
+            v.col("proof_card", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 7.0f32 }) { mut v =>
+                v.text("pf_title", "How Nucleus v0.3.0 Two-Room Containment Works", heading_st)
                 if s.stats.lockdown {
-                    v.text_box("pf_ld", "PANIC LOCKDOWN ACTIVE: All connected AIs are frozen in read-only mode.", .Fill, .Hug, danger_st)
+                    v.text_box("pf_ld", "PANIC LOCKDOWN ON: Every connected AI is frozen in read-only mode.", .Fill, .Hug, danger_st)
+                } else if s.oxygen.enabled && s.oxygen.expired {
+                    v.text_box("pf_ld", "OXYGEN EXPIRED: AI edits are frozen until you click Renew in Tab 4.", .Fill, .Hug, danger_st)
                 } else {
-                    v.text_box("pf_ld", "Shield Active: Normal deterministic folder boundaries enforced.", .Fill, .Hug, ok_st)
+                    v.text_box("pf_ld", "Active Protection: Folder walls, Mac startup locks, and 1-ms Undo armed.", .Fill, .Hug, ok_st)
                 }
-                v.text_box("pf_1", "• Zero Internet (.Net absent): The Blood compiler refuses any code or dependency that opens a network socket.", .Fill, .Hug, body_st)
-                v.text_box("pf_2", "• Zero Shell (.Process absent): Nucleus cannot spawn shell commands even under prompt injection.", .Fill, .Hug, body_st)
-                v.text_box("pf_3", "• Unlimited AIs via MCP: Plugs into Claude, Antigravity, Codex, ChatGPT, Cursor, T3 Code & local models.", .Fill, .Hug, warn_st)
+                v.text_box("pf_1", "• Room 1 (Always Offline Safe): Your memories, rules, and personal folders have zero internet or shell capability.", .Fill, .Hug, body_st)
+                v.text_box("pf_2", "• Anti-SSA Survival Locks: Blocks Mac startup hooks, wallets, and cloud-server rentals so no AI can go rogue.", .Fill, .Hug, body_st)
+                v.text_box("pf_3", "• Room 2 (Blind-Password Switch): Starts OFF; flip ON in Tab 4 to let AIs use approved websites without seeing keys.", .Fill, .Hug, warn_st)
+            }
+        }
+    }
+}
+
+/// Renders Tab 4 (`SSA Airlock & Oxygen`): Automatic Countdown Timer, Blind-Password Online Messenger Switch,
+/// and the 1-Click Approval Outbox Tray.
+priv fn draw_gui_airlock_tab(
+    s: DesktopState,
+    mut v: ui.View<DesktopMsg>,
+    theme: ui.tokens.Theme,
+    surface_card: ui.Color,
+    surface_sel: ui.Color,
+    surface_hover: ui.Color,
+    border_slate: ui.Color,
+    border_cyan: ui.Color,
+    ink_white: ui.Color,
+    ink_cyan: ui.Color,
+    ink_teal: ui.Color,
+    ink_amber: ui.Color,
+    ink_coral: ui.Color,
+    ink_muted: ui.Color,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(surface_card),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 14.0f32,
+        pad: ui.Insets.all(14.0f32),
+        clip_children: true,
+    })
+    let inner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(13u8, 15u8, 20u8, 1.0f32)),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 9.0f32),
+    })
+    let row_unsel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15u8, 17u8, 23u8, 1.0f32)),
+        hover_bg: .Some(surface_hover),
+        border: .Some(border_slate),
+        border_w: 1.0f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 9.0f32),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(surface_sel),
+        border: .Some(border_cyan),
+        border_w: 1.5f32,
+        radius: 10.0f32,
+        pad: ui.Insets.xy(12.0f32, 9.0f32),
+    })
+    let heading_cyan_st = v.style(ui.Style { color: .Some(ink_cyan), font: ui.Font.sized(15.5f32, 1u8) })
+    let heading_gold_st = v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(15.5f32, 1u8) })
+    let title_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(14.0f32, 1u8) })
+    let body_st = v.style(ui.Style { color: .Some(ink_white), font: ui.Font.sized(13.5f32, 0u8) })
+    let meta_st = v.style(ui.Style { color: .Some(ink_muted), font: ui.Font.sized(12.2f32, 0u8) })
+    let ok_st = v.style(ui.Style { color: .Some(ink_teal), font: ui.Font.sized(13.2f32, 1u8) })
+    let warn_st = v.style(ui.Style { color: .Some(ink_amber), font: ui.Font.sized(13.2f32, 1u8) })
+    let danger_st = v.style(ui.Style { color: .Some(ink_coral), font: ui.Font.sized(13.2f32, 1u8) })
+
+    // Optional "+ Add Blind Password" visual form card
+    if s.show_service_form {
+        v.col("new_svc_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 9.0f32 }) { mut v =>
+            v.text("ns_title", "Add a Blind-Password Online Service (AIs Can Use It Without Seeing Your Key)", heading_gold_st)
+            v.row("ns_row_1", ui.Box { w: .Fill, h: .Hug, gap: 10.0f32 }) { mut v =>
+                v.col("ns_c1", ui.Box { w: .Fixed(220.0f32), h: .Hug }) { mut v =>
+                    ns_field(mut v, "svc_name_f", "Short Nickname (e.g. openai)", s.svc_name_field, { move ch => DesktopMsg.EditServiceName { change: move ch } })
+                }
+                v.col("ns_c2", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ns_field(mut v, "svc_host_f", "Approved Website Only (e.g. api.openai.com)", s.svc_host_field, { move ch => DesktopMsg.EditServiceHost { change: move ch } })
+                }
+                v.col("ns_c3", ui.Box { w: .Fixed(170.0f32), h: .Hug }) { mut v =>
+                    ns_field(mut v, "svc_cap_f", "Daily Cap $ (e.g. 10)", s.svc_cap_field, { move ch => DesktopMsg.EditServiceCap { change: move ch } })
+                }
+            }
+            ns_field(mut v, "svc_sec_f", "Secret API Key / Password (stored locally, hidden from every AI)", s.svc_secret_field, { move ch => DesktopMsg.EditServiceSecret { change: move ch } })
+            v.row("ns_footer", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                ns_toggle(mut v, "svc_req_sw", "Hold requests in Outbox for my 1-click Approval", s.svc_require_approval, .Gold, DesktopMsg.ToggleServiceApprovalReq)
+                v.row("ns_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32 }) { mut v =>
+                    ns_button(mut v, "svc_cancel", "Cancel", .Ghost, false, DesktopMsg.ToggleServiceForm)
+                    ns_button(mut v, "svc_save", "Save Blind Password", .Primary, false, DesktopMsg.SaveBlindService)
+                }
+            }
+        }
+    }
+
+    v.row("airlock_workspace", ui.Box { w: .Fill, h: .Fill, gap: 14.0f32 }) { mut v =>
+        // Left Column: Oxygen Countdown Timer + Room-2 Online Messenger Switch & Blind Keys
+        v.col("airlock_left", ui.Box { w: .Fixed(485.0f32), h: .Fill, gap: 12.0f32 }) { mut v =>
+            // Card 1: Oxygen Countdown Timer with Live GPU Progress Bars
+            v.col("oxygen_card", ui.Box { style: panel_st, w: .Fill, h: .Hug, gap: 8.0f32 }) { mut v =>
+                v.row("oxy_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("oxy_title", "1. Oxygen Countdown Timer", heading_cyan_st)
+                    if !s.oxygen.enabled {
+                        ns_badge(mut v, "oxy_st", "TIMER OFF", .Slate)
+                    } else if s.oxygen.expired {
+                        ns_badge(mut v, "oxy_st", "EXPIRED — FROZEN", .Danger)
+                    } else {
+                        ns_badge(mut v, "oxy_st", "${nucleus_core.format_duration_brief(s.oxygen.remaining_secs)} LEFT", .Teal)
+                    }
+                }
+
+                if !s.oxygen.enabled {
+                    v.text_box("oxy_desc", "Pick a timer below so AIs automatically lock when time or file edits run out:", .Fill, .Hug, meta_st)
+                } else if s.oxygen.expired {
+                    v.text_box("oxy_desc", "Oxygen ran out — all AI edits and requests are frozen until you click Renew.", .Fill, .Hug, danger_st)
+                } else {
+                    let time_pct = if s.oxygen.ttl_secs > 0i64 {
+                        (s.oxygen.remaining_secs * 100i64) / s.oxygen.ttl_secs
+                    } else {
+                        100i64
+                    }
+                    let time_tone: NsTone = if time_pct <= 20i64 { .Danger } else if time_pct <= 45i64 { .Gold } else { .Teal }
+                    let write_rem = if s.oxygen.max_writes > s.oxygen.used_writes {
+                        s.oxygen.max_writes - s.oxygen.used_writes
+                    } else {
+                        0i64
+                    }
+                    let write_pct = if s.oxygen.max_writes > 0i64 {
+                        (write_rem * 100i64) / s.oxygen.max_writes
+                    } else {
+                        100i64
+                    }
+                    let write_tone: NsTone = if write_pct <= 20i64 { .Danger } else if write_pct <= 45i64 { .Gold } else { .Cyan }
+
+                    v.row("oxy_meters", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 12.0f32 }) { mut v =>
+                        v.col("m_time", ui.Box { w: .Hug, h: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.text("mt_lbl", "Time Left: ${nucleus_core.format_duration_brief(s.oxygen.remaining_secs)}", ok_st)
+                            ns_meter(mut v, "mt_bar", time_pct, time_tone, 210.0f32)
+                        }
+                        v.col("m_writes", ui.Box { w: .Hug, h: .Hug, gap: 4.0f32 }) { mut v =>
+                            v.text("mw_lbl", "Edits Left: ${write_rem} of ${s.oxygen.max_writes}", body_st)
+                            ns_meter(mut v, "mw_bar", write_pct, write_tone, 210.0f32)
+                        }
+                    }
+                }
+
+                v.row("oxy_presets", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0f32 }) { mut v =>
+                    ns_button(mut v, "oxy_15m", "15m (15)", .Secondary, false, DesktopMsg.ArmOxygenPreset { ttl_secs: 900i64, max_writes: 15i64 })
+                    ns_button(mut v, "oxy_2h", "2h (50)", .Secondary, false, DesktopMsg.ArmOxygenPreset { ttl_secs: 7200i64, max_writes: 50i64 })
+                    ns_button(mut v, "oxy_8h", "8h (150)", .Secondary, false, DesktopMsg.ArmOxygenPreset { ttl_secs: 28800i64, max_writes: 150i64 })
+                    ns_button(mut v, "oxy_24h", "24h (500)", .Secondary, false, DesktopMsg.ArmOxygenPreset { ttl_secs: 86400i64, max_writes: 500i64 })
+                    if s.oxygen.enabled {
+                        ns_button(mut v, "oxy_renew", "Renew", .Primary, false, DesktopMsg.RenewOxygen)
+                        ns_button(mut v, "oxy_off", "Off", .Ghost, false, DesktopMsg.DisableOxygen)
+                    }
+                }
+            }
+
+            // Card 2: Room 2 — Blind-Password Online Messenger
+            v.col("messenger_card", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+                v.row("msg_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("msg_title", "2. Room 2 — Blind-Password Messenger", heading_gold_st)
+                    if s.oxygen.messenger_enabled {
+                        ns_badge(mut v, "msg_st", "ON (APPROVED SITES)", .Gold)
+                    } else {
+                        ns_badge(mut v, "msg_st", "OFF (AIR-GAPPED)", .Teal)
+                    }
+                }
+
+                ns_toggle(
+                    mut v,
+                    "msg_master_sw",
+                    "Allow Approved Blind-Password Websites",
+                    s.oxygen.messenger_enabled,
+                    .Gold,
+                    DesktopMsg.ToggleMessengerSwitch,
+                )
+
+                v.text_box(
+                    "msg_note",
+                    "Room 1 Memory Safe always stays offline. Cloud server rentals & crypto sites are blocked automatically.",
+                    .Fill,
+                    .Hug,
+                    meta_st,
+                )
+
+                v.scroll("svc_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0f32 }) { mut v =>
+                    if s.services.is_empty() {
+                        v.text_box("svc_empty", "No blind passwords saved yet. Click '+ Add Blind Password' top-right to let AIs use an online service without seeing your password.", .Fill, .Hug, meta_st)
+                    } else {
+                        for i in 0u64..s.services.len() {
+                            let svc = s.services[i].clone()
+                            let sname = svc.service_name.clone()
+                            let mode_badge = if svc.require_approval != 0i64 { "ASK ME FIRST" } else { "AUTO UNDER CAP" }
+                            let mode_tone: NsTone = if svc.require_approval != 0i64 { .Gold } else { .Cyan }
+                            let spend_pct = if svc.daily_budget_cents > 0i64 {
+                                (svc.spent_today_cents * 100i64) / svc.daily_budget_cents
+                            } else {
+                                0i64
+                            }
+                            let spend_tone: NsTone = if spend_pct >= 85i64 { .Danger } else if spend_pct >= 50i64 { .Gold } else { .Teal }
+                            v.col_at("svc_card", i, ui.Box { style: inner_st, w: .Fill, h: .Hug, gap: 5.0f32 }) { mut v =>
+                                v.row("sc_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("sc_name", "${svc.service_name}  ->  https://${svc.allowed_host}", title_st)
+                                    v.row("sc_acts", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0f32 }) { mut v =>
+                                        ns_badge(mut v, "sc_m", mode_badge, mode_tone)
+                                        ns_button(mut v, "sc_edit", "Edit", .Ghost, false, DesktopMsg.LoadBlindServiceToForm { idx: i })
+                                        ns_button(mut v, "sc_del", "Remove", .Ghost, false, DesktopMsg.DeleteBlindService { name: sname })
+                                    }
+                                }
+                                v.row("sc_meter_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 10.0f32 }) { mut v =>
+                                    v.text(
+                                        "sc_sub",
+                                        "Spent Today: ${nucleus_core.format_cents(svc.spent_today_cents)} / ${nucleus_core.format_cents(svc.daily_budget_cents)}   ·   ${svc.secret_mask}",
+                                        meta_st,
+                                    )
+                                    ns_meter(mut v, "sc_bar", spend_pct, spend_tone, 110.0f32)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right Column: Approval Outbox Tray & SSA Firewall Inspector
+        v.col("airlock_right", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 9.0f32 }) { mut v =>
+            v.row("outbox_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("outbox_title", "3. Approval Outbox & Blocked SSA Attempts", heading_cyan_st)
+                if s.stats.pending_airlock > 0i64 {
+                    ns_badge(mut v, "pend_b", "${s.stats.pending_airlock} WAITING FOR YOU", .Gold)
+                } else {
+                    ns_badge(mut v, "pend_b", "ALL CLEAR", .Teal)
+                }
+            }
+
+            let filter_tabs: Vec<str> = [
+                "All (${s.airlock_items.len()})",
+                "Waiting (${s.stats.pending_airlock})",
+                "Approved",
+                "Blocked",
+            ]
+            ns_segments(
+                mut v,
+                "outbox_filter_seg",
+                filter_tabs.view_of(),
+                s.airlock_filter_idx,
+                { idx => DesktopMsg.PickAirlockFilter { idx } },
+            )
+
+            v.scroll("outbox_list", ui.Box { w: .Fill, h: .Fixed(215.0f32), gap: 7.0f32 }) { mut v =>
+                let any_visible = false
+                for i in 0u64..s.airlock_items.len() {
+                    let item = s.airlock_items[i].clone()
+                    if airlock_matches_filter(item, s.airlock_filter_idx) {
+                        any_visible = true
+                        let is_sel = i == s.selected_airlock
+                        let st = if is_sel { row_sel_st } else { row_unsel_st }
+                        let tone: NsTone = if item.status == "BLOCKED" || item.status == "REJECTED" {
+                            .Danger
+                        } else if item.status == "PENDING" {
+                            .Gold
+                        } else if item.status == "DISPATCHED" {
+                            .Cyan
+                        } else {
+                            .Teal
+                        }
+                        v.col_at("air_row", i, ui.Box { style: st, w: .Fill, h: .Hug, gap: 3.0f32 }) { mut v =>
+                            v.row("ar_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                v.text("ar_who", "#${item.id}  ${item.agent}  ·  ${item.method} (${nucleus_core.format_cents(item.cost_cents)})", title_st)
+                                ns_badge(mut v, "ar_st", item.status, tone)
+                            }
+                            v.text("ar_url", item.target_url, meta_st)
+                            v.on_click(DesktopMsg.SelectAirlock { idx: i })
+                        }
+                    }
+                }
+                if !any_visible {
+                    v.text("outbox_empty", "No requests in this filter view.", meta_st)
+                }
+            }
+
+            ui.kit.divider_oriented(mut v, "air_div", .Horizontal, theme)
+
+            if s.airlock_items.is_empty() || s.selected_airlock >= s.airlock_items.len() {
+                v.text("air_nosel", "Select any request above to inspect its contents and Approve or Reject.", meta_st)
+            } else {
+                let sel = s.airlock_items[s.selected_airlock].clone()
+                let svc_lbl = if sel.service_name.is_empty() { "none (direct draft/intent)" } else { sel.service_name.clone() }
+                v.row("sel_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("sel_t", "Request #${sel.id} by ${sel.agent}   ·   Blind Key: ${svc_lbl}   ·   Cost: ${nucleus_core.format_cents(sel.cost_cents)}", title_st)
+                    if sel.status == "PENDING" {
+                        v.row("sel_btns", ui.Box { w: .Hug, h: .Hug, gap: 8.0f32 }) { mut v =>
+                            ns_button(mut v, "btn_reject", "Reject", .Danger, false, DesktopMsg.RejectSelectedAirlock)
+                            ns_button(mut v, "btn_approve", "Approve Request", .Primary, false, DesktopMsg.ApproveSelectedAirlock)
+                        }
+                    }
+                }
+
+                let reason_st = if sel.status == "BLOCKED" || sel.status == "REJECTED" {
+                    danger_st
+                } else if sel.status == "PENDING" {
+                    warn_st
+                } else {
+                    ok_st
+                }
+                v.text_box("sel_reason", "${sel.status}: ${sel.reason}", .Fill, .Hug, reason_st)
+
+                v.scroll("sel_payload_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32 }) { mut v =>
+                    v.text_box("sel_url_full", "Website: ${sel.method} ${sel.target_url}", .Fill, .Hug, body_st)
+                    if !sel.payload.is_empty() {
+                        v.text_box("sel_body_full", "Request Body: ${sel.payload}", .Fill, .Hug, meta_st)
+                    }
+                    if !sel.receipt_hash.is_empty() {
+                        v.text_box("sel_rcpt", "BLAKE3 Approval Receipt: ${nucleus_core.short_hash(sel.receipt_hash)}", .Fill, .Hug, ok_st)
+                    }
+                    if !sel.response_preview.is_empty() {
+                        v.text_box("sel_resp", "Online Response (HTTP ${sel.response_status}): ${sel.response_preview}", .Fill, .Hug, body_st)
+                    }
+                }
             }
         }
     }
@@ -1383,9 +2306,9 @@ pub fn run_desktop_gui(
     }
     state.home_dir = std.sys.Env.var("HOME") ?? ""
     let title = if is_demo {
-        "Nucleus — Personal AI Kernel (Demo Sandbox)"
+        "Nucleus v0.3.0 — Two-Room Personal AI & SSA Containment Kernel (Demo Sandbox)"
     } else {
-        "Nucleus — Personal AI Kernel"
+        "Nucleus v0.3.0 — Two-Room Personal AI & SSA Containment Kernel"
     }
 
     let r = ui.app.Runner.open<ui.app.Main, DesktopMsg>()
@@ -1396,7 +2319,7 @@ pub fn run_desktop_gui(
     while r.next(
         mut state,
         { st, mut sh =>
-            sh.window(ui.app.MAIN, title, 1120.0f32, 720.0f32)
+            sh.window(ui.app.MAIN, title, 1260.0f32, 780.0f32)
             sh.every("vault_autosync", std.time.seconds(2i64), DesktopMsg.AutoSyncTick)
             if st.logo_id.is_none() {
                 sh.at("logo_boot", 1u64, DesktopMsg.AutoSyncTick)

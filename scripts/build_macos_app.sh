@@ -14,11 +14,20 @@ if [ ! -x "$ROOT/nucleus" ]; then
   (cd "$ROOT" && blood build nucleus.main -o ./nucleus)
 fi
 
+if [ ! -x "$ROOT/nucleus-messenger" ]; then
+  echo "Building isolated Room-2 Blind-Password Messenger binary with Blood..."
+  (cd "$ROOT" && blood build nucleus_messenger.main -o ./nucleus-messenger)
+fi
+
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$ROOT/nucleus" "$APP_BUNDLE/Contents/MacOS/Nucleus"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Nucleus"
+if [ -x "$ROOT/nucleus-messenger" ]; then
+  cp "$ROOT/nucleus-messenger" "$APP_BUNDLE/Contents/MacOS/nucleus-messenger"
+  chmod +x "$APP_BUNDLE/Contents/MacOS/nucleus-messenger"
+fi
 [ -f "$ROOT/docs/assets/logo-dark.png" ] && cp "$ROOT/docs/assets/logo-dark.png" "$APP_BUNDLE/Contents/Resources/logo-dark.png"
 [ -f "$ROOT/docs/assets/icon.png" ] && cp "$ROOT/docs/assets/icon.png" "$APP_BUNDLE/Contents/Resources/icon.png"
 
@@ -58,9 +67,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>3</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>

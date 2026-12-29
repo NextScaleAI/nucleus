@@ -1,0 +1,1289 @@
+namespace nucleus_core
+
+/// Live snapshot of the human owner's SSA Oxygen Lease & Online Messenger master switch.
+@derive(std.Json, Eq, Show, Copy)
+pub struct OxygenStatus {
+    pub enabled: bool,
+    pub has_deadline: bool,
+    pub expired: bool,
+    pub expires_unix: i64,
+    pub remaining_secs: i64,
+    pub ttl_secs: i64,
+    pub used_writes: i64,
+    pub max_writes: i64,
+    pub messenger_enabled: bool,
+}
+
+/// Public, secret-free view of a configured Blind-Password Online Service.
+/// `secret_token` is intentionally absent from this struct so no UI table, CLI list,
+/// or AI MCP query can ever serialize raw credentials.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct BlindServiceView {
+    pub id: i64,
+    pub service_name: str,
+    pub allowed_host: str,
+    pub auth_header: str,
+    pub secret_mask: str,
+    pub daily_budget_cents: i64,
+    pub spent_today_cents: i64,
+    pub spent_day_utc: str,
+    pub require_approval: i64,
+    pub updated_at: str,
+}
+
+/// Internal record used exclusively by Room 2 (`nucleus_messenger`) at HTTPS dispatch time.
+@derive(sql.Row, Eq)
+pub struct BlindServiceSecretRecord {
+    pub service_name: str,
+    pub allowed_host: str,
+    pub auth_header: str,
+    pub secret_token: str,
+    pub daily_budget_cents: i64,
+    pub spent_today_cents: i64,
+    pub spent_day_utc: str,
+    pub require_approval: i64,
+}
+
+/// Structured input for adding or updating a Blind-Password Online Service.
+pub struct BlindServiceInput {
+    pub service_name: str,
+    pub allowed_host: str,
+    pub auth_header: str = "Authorization",
+    pub secret_token: str,
+    pub daily_budget_cents: i64 = 500i64,
+    pub require_approval: bool = true,
+}
+
+/// One outbound AI request or high-stakes intent tracked in the SSA Airlock Outbox.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct AirlockAction {
+    pub id: i64,
+    pub created_at: str,
+    pub agent: str,
+    pub category: str,
+    pub service_name: str,
+    pub method: str,
+    pub target_url: str,
+    pub payload: str,
+    pub cost_cents: i64,
+    pub status: str,
+    pub reason: str,
+    pub receipt_hash: str,
+    pub response_status: i64,
+    pub response_preview: str,
+}
+
+/// Structured input for `stage_airlock_action`.
+pub struct StageActionInput {
+    pub agent: str = "ai",
+    pub category: str = "api_call",
+    pub service_name: str = "",
+    pub method: str = "POST",
+    pub target_url: str = "",
+    pub payload: str = "",
+    pub cost_cents: i64 = 0i64,
+    pub home_dir: str = "",
+}
+
+/// Deterministic outcome when an AI stages an outbound action into the SSA Airlock.
+@derive(Eq, Show)
+pub enum StageOutcome {
+    PendingApproval { action_id: i64, summary: str }
+    ApprovedReady { action_id: i64, receipt_hash: str, summary: str }
+    Blocked { action_id: i64, reason: str }
+}
+
+/// Current UTC Unix epoch time in whole seconds.
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+/// Current UTC calendar date (`YYYY-MM-DD`) derived from `now_rfc3339()`.
+pub fn today_utc_day() -> str needs { std.sys.Clock } {
+    let stamp = now_rfc3339()
+    if stamp.len() >= 10u64 {
+        let end = stamp.floor_char_boundary(10u64)
+        let out = ""
+        out.push(stamp[0u64..end])
+        out
+    } else {
+        stamp
+    }
+}
+
+/// Converts ASCII uppercase bytes `A..=Z` in `raw` to lowercase `a..=z`, leaving UTF-8 bytes intact.
+pub fn ascii_lower(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            bytes[i] = b + 32u8
+        }
+    }
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => s,
+        .Err(_) => raw.clone(),
+    }
+}
+
+/// Converts ASCII lowercase bytes `a..=z` in `raw` to uppercase `A..=Z`.
+pub fn ascii_upper(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 97u8 && b <= 122u8 {
+            bytes[i] = b - 32u8
+        }
+    }
+    match try std.text.from_utf8(bytes) {
+        .Ok(s) => s,
+        .Err(_) => raw.clone(),
+    }
+}
+
+/// Formats integer cents (e.g. `1250`) into a plain-English dollar string (`"$12.50"`).
+pub fn format_cents(cents: i64) -> str {
+    let neg = cents < 0i64
+    let abs_val = if neg { 0i64 - cents } else { cents }
+    let dollars = abs_val / 100i64
+    let rem = abs_val % 100i64
+    let pad = if rem < 10i64 { "0" } else { "" }
+    let prefix = if neg { "-$" } else { "$" }
+    "${prefix}${dollars}.${pad}${rem}"
+}
+
+/// Formats remaining lease seconds into compact human-readable form (`"2h 15m"`, `"45s"`, `"EXPIRED"`).
+pub fn format_duration_brief(secs: i64) -> str {
+    if secs <= 0i64 {
+        return "0s (EXPIRED)"
+    }
+    let hours = secs / 3600i64
+    let mins = (secs % 3600i64) / 60i64
+    let rem_s = secs % 60i64
+    if hours > 0i64 {
+        "${hours}h ${mins}m"
+    } else if mins > 0i64 {
+        "${mins}m ${rem_s}s"
+    } else {
+        "${rem_s}s"
+    }
+}
+
+priv fn meta_str_or(key: str, fallback: str) -> str needs { sql.Db } fails { Error } {
+    let found = sql"SELECT v FROM meta WHERE k = $key".scalar_opt<str>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    found ?? fallback.clone()
+}
+
+priv fn meta_i64_or(key: str, fallback: i64) -> i64 needs { sql.Db } fails { Error } {
+    let raw = meta_str_or(key, "")?
+    if raw.is_empty() {
+        return fallback
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(raw)
+    parsed ?? fallback
+}
+
+priv fn set_meta_str(key: str, val: str) needs { sql.Db } fails { Error } {
+    let _ = sql"INSERT INTO meta (k, v) VALUES ($key, $val) ON CONFLICT(k) DO UPDATE SET v = excluded.v".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+priv fn set_meta_i64(key: str, val: i64) needs { sql.Db } fails { Error } {
+    set_meta_str(key, "${val}")?
+}
+
+/// Reads the current SSA Oxygen Lease state and Online Messenger master switch without mutating counters.
+pub fn get_oxygen_status() -> OxygenStatus needs { sql.Db, std.sys.Clock } fails { Error } {
+    let enabled = meta_str_or("oxygen_enabled", "0")? == "1"
+    let has_deadline = meta_str_or("oxygen_has_deadline", "0")? == "1"
+    let expires_unix = meta_i64_or("oxygen_expires_unix", 0i64)?
+    let ttl_secs = meta_i64_or("oxygen_ttl_secs", 7200i64)?
+    let used_writes = meta_i64_or("oxygen_used_writes", 0i64)?
+    let max_writes = meta_i64_or("oxygen_max_writes", 50i64)?
+    let messenger_enabled = meta_str_or("messenger_enabled", "0")? == "1"
+
+    let now_s = now_unix_secs()
+    let rem = if enabled && has_deadline {
+        let diff = expires_unix - now_s
+        if diff > 0i64 { diff } else { 0i64 }
+    } else {
+        ttl_secs
+    }
+
+    let time_expired = enabled && has_deadline && now_s >= expires_unix
+    let quota_expired = enabled && max_writes > 0i64 && used_writes >= max_writes
+
+    OxygenStatus {
+        enabled,
+        has_deadline,
+        expired: time_expired || quota_expired,
+        expires_unix,
+        remaining_secs: rem,
+        ttl_secs,
+        used_writes,
+        max_writes,
+        messenger_enabled,
+    }
+}
+
+/// Arms or updates the SSA Oxygen Lease timer (`ttl_secs > 0` enables countdown; `max_writes > 0` caps mutations).
+pub fn arm_oxygen_lease(
+    ttl_secs: i64,
+    max_writes: i64,
+    actor: str,
+) -> OxygenStatus needs { sql.Db, std.sys.Clock } fails { Error } {
+    if ttl_secs < 0i64 || max_writes < 0i64 {
+        fail Error.Policy { message: "Oxygen timer seconds and write limit cannot be negative" }
+    }
+    if ttl_secs > 31_536_000i64 {
+        fail Error.Policy { message: "Oxygen timer duration cannot exceed 365 days" }
+    }
+    if ttl_secs == 0i64 && max_writes == 0i64 {
+        fail Error.Policy { message: "Specify a positive timer duration or write limit to arm Oxygen Lease" }
+    }
+    let now_s = now_unix_secs()
+    let has_dl = ttl_secs > 0i64
+    let exp = if has_dl { now_s + ttl_secs } else { 0i64 }
+
+    set_meta_str("oxygen_enabled", "1")?
+    set_meta_str("oxygen_has_deadline", if has_dl { "1" } else { "0" })?
+    set_meta_i64("oxygen_ttl_secs", if has_dl { ttl_secs } else { 7200i64 })?
+    set_meta_i64("oxygen_expires_unix", exp)?
+    set_meta_i64("oxygen_max_writes", max_writes)?
+    set_meta_i64("oxygen_used_writes", 0i64)?
+
+    let time_lbl = if has_dl { format_duration_brief(ttl_secs) } else { "no time limit" }
+    let write_lbl = if max_writes > 0i64 { "${max_writes} max AI writes" } else { "unlimited writes" }
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "arm_oxygen",
+        target: "kernel://oxygen_lease",
+        verdict: "ALLOWED",
+        detail: "Armed Oxygen Lease (${time_lbl}, ${write_lbl})",
+    })?
+    get_oxygen_status()?
+}
+
+/// Renews the active Oxygen Lease back to full duration and resets used AI writes to `0`.
+pub fn renew_oxygen_lease(actor: str) -> OxygenStatus needs { sql.Db, std.sys.Clock } fails { Error } {
+    let ttl = meta_i64_or("oxygen_ttl_secs", 7200i64)?
+    let safe_ttl = if ttl > 0i64 { ttl } else { 7200i64 }
+    let max_w = meta_i64_or("oxygen_max_writes", 50i64)?
+    let now_s = now_unix_secs()
+    let exp = now_s + safe_ttl
+
+    set_meta_str("oxygen_enabled", "1")?
+    set_meta_str("oxygen_has_deadline", "1")?
+    set_meta_i64("oxygen_ttl_secs", safe_ttl)?
+    set_meta_i64("oxygen_expires_unix", exp)?
+    set_meta_i64("oxygen_used_writes", 0i64)?
+
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "renew_oxygen",
+        target: "kernel://oxygen_lease",
+        verdict: "ALLOWED",
+        detail: "Renewed Oxygen Lease (+${format_duration_brief(safe_ttl)}, write counter reset to 0/${max_w})",
+    })?
+    get_oxygen_status()?
+}
+
+/// Disables the Oxygen Lease countdown (returning to uncapped operation while preserving folder shields).
+pub fn disable_oxygen_lease(actor: str) -> OxygenStatus needs { sql.Db, std.sys.Clock } fails { Error } {
+    set_meta_str("oxygen_enabled", "0")?
+    set_meta_str("oxygen_has_deadline", "0")?
+    set_meta_i64("oxygen_used_writes", 0i64)?
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "disable_oxygen",
+        target: "kernel://oxygen_lease",
+        verdict: "ALLOWED",
+        detail: "Oxygen Lease timer turned off (uncapped mode)",
+    })?
+    get_oxygen_status()?
+}
+
+/// Checks whether an AI write/staging operation has active Oxygen, consuming 1 write unit when armed.
+/// Returns `.Some(reason)` when the lease has expired or exhausted its write budget.
+pub fn check_and_consume_oxygen() -> Option<str> needs { sql.Db, std.sys.Clock } fails { Error } {
+    let st = get_oxygen_status()?
+    if !st.enabled {
+        return .None
+    }
+    let now_s = now_unix_secs()
+    if st.has_deadline && now_s >= st.expires_unix {
+        return .Some("SSA Oxygen Timer expired — click 'Renew Oxygen' in Nucleus.app to resume AI writes")
+    }
+    if st.max_writes > 0i64 && st.used_writes >= st.max_writes {
+        return .Some("SSA Oxygen write limit reached (${st.used_writes}/${st.max_writes}) — click 'Renew Oxygen' in Nucleus.app")
+    }
+    set_meta_i64("oxygen_used_writes", st.used_writes + 1i64)?
+    .None
+}
+
+/// Enables or disables the Room-2 Online Blind-Password Messenger master switch.
+pub fn set_messenger_enabled(enabled: bool, actor: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    set_meta_str("messenger_enabled", if enabled { "1" } else { "0" })?
+    let detail = if enabled {
+        "Online Messenger switched ON (approved websites & blind keys active)"
+    } else {
+        "Online Messenger switched OFF (100% air-gapped offline mode)"
+    }
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "set_messenger",
+        target: "kernel://messenger_switch",
+        verdict: "ALLOWED",
+        detail,
+    })?
+}
+
+/// Checks whether `host` belongs to a cloud/VPS server-rental or crypto-transfer platform
+/// that could let an autonomous agent buy its own compute or move unmonitored funds (SSA vector).
+pub fn check_banned_ssa_host(raw_host: str) -> Option<str> {
+    let host = ascii_lower(raw_host.trim())
+    let banned_compute = [
+        "amazonaws.com",
+        "aws.amazon.com",
+        "digitalocean.com",
+        "hetzner.com",
+        "hetzner.cloud",
+        "linode.com",
+        "vultr.com",
+        "runpod.io",
+        "vast.ai",
+        "lambdalabs.com",
+        "lambda.ai",
+        "fly.io",
+        "railway.app",
+        "render.com",
+        "modal.com",
+        "replicate.com",
+        "together.xyz",
+        "baseten.co",
+        "coreweave.com",
+        "paperspace.com",
+        "ovh.com",
+        "scaleway.com",
+        "ngrok.io",
+    ]
+    for domain in banned_compute {
+        let suffix = ".${domain}"
+        if host == domain || host.ends_with(suffix) {
+            return .Some("Anti-SSA Compute Shield: '${host}' is a cloud/server-rental provider (agents cannot rent their own compute)")
+        }
+    }
+
+    let banned_crypto = [
+        "binance.com",
+        "coinbase.com",
+        "kraken.com",
+        "bybit.com",
+        "okx.com",
+        "uniswap.org",
+        "metamask.io",
+        "phantom.app",
+    ]
+    for domain in banned_crypto {
+        let suffix = ".${domain}"
+        if host == domain || host.ends_with(suffix) {
+            return .Some("Anti-SSA Treasury Shield: '${host}' is a crypto/exchange host (agents cannot hold or move autonomous funds)")
+        }
+    }
+    .None
+}
+
+priv fn is_all_digits_or_dots(host: str) -> bool {
+    let bytes = std.bytes.of_str(host)
+    if bytes.is_empty() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !is_digit && b != 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_bad_host_byte(host: str) -> bool {
+    let bytes = std.bytes.of_str(host)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 46u8
+        if !ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates and normalizes an HTTPS URL or bare domain down to a clean lowercase public hostname.
+pub fn parse_and_validate_https_url(raw_url: str) -> Result<str, str> {
+    let trimmed = raw_url.trim()
+    let lower = ascii_lower(trimmed)
+    if !lower.starts_with("https://") {
+        return .Err("Only encrypted https:// URLs are allowed in the SSA Airlock")
+    }
+    let rest = ""
+    rest.push(lower[8u64..lower.len()])
+    if rest.is_empty() {
+        return .Err("URL is missing a website hostname after https://")
+    }
+
+    // Extract authority before first '/', '?', or '#'
+    let bytes = std.bytes.of_str(rest)
+    let end_idx = bytes.len()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end_idx = i
+            break
+        }
+    }
+    if end_idx == 0u64 {
+        return .Err("URL has an empty website hostname")
+    }
+    let authority = ""
+    authority.push(rest[0u64..end_idx])
+
+    if authority.contains("@") {
+        return .Err("URLs containing '@' userinfo credentials are forbidden")
+    }
+    if authority.starts_with("[") || authority.contains("[") || authority.contains("]") {
+        return .Err("Raw IPv6 literal addresses are forbidden; use an approved domain name")
+    }
+
+    let host = if authority.ends_with(":443") {
+        let h = ""
+        h.push(authority[0u64..(authority.len() - 4u64)])
+        h
+    } else if authority.contains(":") {
+        return .Err("Non-standard ports in '${authority}' are forbidden; standard HTTPS (443) only")
+    } else {
+        authority
+    }
+
+    if host.is_empty() || !host.contains(".") || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return .Err("Invalid website domain '${host}'")
+    }
+    if has_bad_host_byte(host) {
+        return .Err("Website domain '${host}' contains invalid characters")
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || is_all_digits_or_dots(host)
+    {
+        return .Err("Local, private, or raw-IP network addresses ('${host}') are blocked")
+    }
+    if check_banned_ssa_host(host) is .Some(ssa_reason) {
+        return .Err(ssa_reason)
+    }
+    .Ok(host)
+}
+
+/// Normalizes a user-entered website domain (`"api.openai.com"` or `"https://api.openai.com/v1"`)
+/// into a verified public hostname (`"api.openai.com"`).
+pub fn normalize_allowed_host(raw_input: str) -> Result<str, str> {
+    let trimmed = raw_input.trim()
+    if trimmed.is_empty() {
+        return .Err("Approved website domain cannot be empty")
+    }
+    let lower = ascii_lower(trimmed)
+    let as_url = if lower.starts_with("https://") || lower.starts_with("http://") {
+        trimmed.clone()
+    } else {
+        "https://${trimmed}"
+    }
+    parse_and_validate_https_url(as_url)
+}
+
+priv fn extract_home_username(home_dir: str) -> Option<str> {
+    let clean = clean_path(home_dir)
+    let mac_prefix = "/Use"
+    mac_prefix.push("rs/")
+    if clean.starts_with(mac_prefix) {
+        let rest = ""
+        rest.push(clean[7u64..clean.len()])
+        let parts = rest.split("/")
+        if !parts.is_empty() && parts[0u64].len() >= 4u64 {
+            return .Some(parts[0u64].clone())
+        }
+    } else if clean.starts_with("/home/") {
+        let rest = ""
+        rest.push(clean[6u64..clean.len()])
+        let parts = rest.split("/")
+        if !parts.is_empty() && parts[0u64].len() >= 4u64 {
+            return .Some(parts[0u64].clone())
+        }
+    }
+    .None
+}
+
+/// Scans outbound URLs and request payloads for accidental personal-path, username, or secret leaks.
+pub fn scrub_outbound_leaks(text: str, home_dir: str) -> Option<str> {
+    if text.is_empty() {
+        return .None
+    }
+    let lower = ascii_lower(text)
+
+    let trimmed_home = home_dir.trim()
+    if !trimmed_home.is_empty() && trimmed_home != "." && trimmed_home != "/" {
+        let lower_home = ascii_lower(clean_path(trimmed_home))
+        if lower_home.len() >= 4u64 && lower.contains(lower_home) {
+            return .Some("Outbound Leak Shield: blocked local Mac home folder path in request")
+        }
+        if extract_home_username(trimmed_home) is .Some(uname) {
+            let lower_user = ascii_lower(uname)
+            if lower.contains(lower_user) {
+                return .Some("Outbound Leak Shield: blocked personal Mac account name in request")
+            }
+        }
+    }
+
+    let mac_lower_prefix = "/use"
+    mac_lower_prefix.push("rs/")
+    if lower.contains(mac_lower_prefix)
+        || lower.contains("/home/")
+        || lower.contains("c:\\users\\")
+        || lower.contains("/.ssh/")
+        || lower.contains("/.aws/")
+        || lower.contains("/.gnupg/")
+        || lower.contains("nucleus.db")
+        || lower.contains("oauth_creds")
+    {
+        return .Some("Outbound Leak Shield: blocked local filesystem/vault path in outbound payload")
+    }
+
+    let secret_markers = [
+        "sk-proj-",
+        "sk-live-",
+        "sk-test-",
+        "sk-ant-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "akia",
+        "xoxb-",
+        "xoxp-",
+        "-----begin ",
+        "bearer sk-",
+        "bearer ghp_",
+        "eyjhbgci",
+    ]
+    for marker in secret_markers {
+        if lower.contains(marker) {
+            return .Some("Outbound Leak Shield: blocked raw API key, private key, or auth token in payload")
+        }
+    }
+
+    .None
+}
+
+priv fn has_crlf_or_empty(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mask_secret_fingerprint(secret: str) -> str {
+    let digest = short_hash(blake3_hex(secret))
+    "HIDDEN (blake3:${digest})"
+}
+
+/// Saves or updates a Blind-Password Online Service in Nucleus.
+/// Connected AI agents can reference `service_name` without ever reading `secret_token`.
+pub fn upsert_blind_service(
+    input: BlindServiceInput,
+) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_name = ascii_lower(input.service_name.trim())
+    if clean_name.is_empty() || clean_name.contains(" ") || clean_name.contains("/") {
+        fail Error.Policy { message: "Service name must be a short single word (e.g. 'weather_api' or 'openai')" }
+    }
+    let host = match normalize_allowed_host(input.allowed_host) {
+        .Ok(h) => h,
+        .Err(msg) => fail Error.Policy { message: msg },
+    }
+    let clean_header = if input.auth_header.trim().is_empty() {
+        "Authorization"
+    } else {
+        input.auth_header.trim()
+    }
+    if has_crlf_or_empty(clean_header) || clean_header.contains(":") || clean_header.contains(" ") {
+        fail Error.Policy { message: "Header name must be a valid HTTP header token (e.g. 'Authorization' or 'X-API-Key')" }
+    }
+    let clean_secret = input.secret_token.trim()
+    if has_crlf_or_empty(clean_secret) {
+        fail Error.Policy { message: "Secret key cannot be empty or contain control characters" }
+    }
+    if input.daily_budget_cents < 0i64 {
+        fail Error.Policy { message: "Daily budget cannot be negative" }
+    }
+
+    let req_flag: i64 = if input.require_approval { 1i64 } else { 0i64 }
+    let mask = mask_secret_fingerprint(clean_secret)
+    let day = today_utc_day()
+    let stamp = now_rfc3339()
+
+    let _ = sql"""
+        INSERT INTO blind_services (
+            service_name, allowed_host, auth_header, secret_token, secret_mask,
+            daily_budget_cents, spent_today_cents, spent_day_utc, require_approval, updated_at
+        )
+        VALUES (
+            $clean_name, $host, $clean_header, $clean_secret, $mask,
+            ${input.daily_budget_cents}, 0, $day, $req_flag, $stamp
+        )
+        ON CONFLICT(service_name) DO UPDATE SET
+            allowed_host = excluded.allowed_host,
+            auth_header = excluded.auth_header,
+            secret_token = excluded.secret_token,
+            secret_mask = excluded.secret_mask,
+            daily_budget_cents = excluded.daily_budget_cents,
+            require_approval = excluded.require_approval,
+            updated_at = excluded.updated_at
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+
+    let mode_lbl = if input.require_approval { "requires 1-click human approval" } else { "auto-approved under daily cap" }
+    let _ = append_audit(AuditSpec {
+        agent: "human",
+        action: "save_blind_service",
+        target: "service://${clean_name}",
+        verdict: "ALLOWED",
+        detail: "Bound blind key for https://${host} (cap ${format_cents(input.daily_budget_cents)}/day, ${mode_lbl})",
+    })?
+}
+
+/// Removes a configured Blind-Password Online Service by name.
+pub fn remove_blind_service(service_name: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_name = ascii_lower(service_name.trim())
+    let changed = sql"DELETE FROM blind_services WHERE service_name = $clean_name".exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    if changed > 0i64 {
+        let _ = append_audit(AuditSpec {
+            agent: "human",
+            action: "remove_blind_service",
+            target: "service://${clean_name}",
+            verdict: "ALLOWED",
+            detail: "Removed blind-password service entry",
+        })?
+        true
+    } else {
+        false
+    }
+}
+
+/// Lists all configured Blind-Password Online Services WITHOUT returning raw secret tokens.
+pub fn list_blind_services() -> Vec<BlindServiceView> needs { sql.Db } fails { Error } {
+    sql"""
+        SELECT id, service_name, allowed_host, auth_header, secret_mask,
+               daily_budget_cents, spent_today_cents, spent_day_utc, require_approval, updated_at
+        FROM blind_services
+        ORDER BY service_name ASC
+    """.query_as<BlindServiceView>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Internal Room-2 lookup used strictly by `nucleus_messenger` when injecting headers on an approved call.
+pub fn lookup_blind_service_secret_for_messenger(
+    service_name: str,
+) -> Option<BlindServiceSecretRecord> needs { sql.Db } fails { Error } {
+    let clean_name = ascii_lower(service_name.trim())
+    sql"""
+        SELECT service_name, allowed_host, auth_header, secret_token,
+               daily_budget_cents, spent_today_cents, spent_day_utc, require_approval
+        FROM blind_services
+        WHERE service_name = $clean_name
+    """.query_opt<BlindServiceSecretRecord>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+priv fn mint_airlock_receipt(
+    action_id: i64,
+    agent: str,
+    target_url: str,
+    cost_cents: i64,
+    stamp: str,
+) -> str {
+    blake3_hex("AIRLOCK_RECEIPT|${action_id}|${agent}|${target_url}|${cost_cents}|${stamp}")
+}
+
+priv struct AirlockRowSpec {
+    pub created_at: str,
+    pub agent: str,
+    pub category: str,
+    pub service_name: str,
+    pub method: str,
+    pub target_url: str,
+    pub payload: str,
+    pub cost_cents: i64,
+    pub status: str,
+    pub reason: str,
+    pub receipt_hash: str,
+}
+
+priv fn insert_airlock_row(spec: AirlockRowSpec) -> i64 needs { sql.Db } fails { Error } {
+    let row = sql"""
+        INSERT INTO airlock_queue (
+            created_at, agent, category, service_name, method, target_url,
+            payload, cost_cents, status, reason, receipt_hash, response_status, response_preview
+        )
+        VALUES (
+            ${spec.created_at}, ${spec.agent}, ${spec.category}, ${spec.service_name}, ${spec.method}, ${spec.target_url},
+            ${spec.payload}, ${spec.cost_cents}, ${spec.status}, ${spec.reason}, ${spec.receipt_hash}, 0, ''
+        )
+        RETURNING id
+    """.query_one<IdRow>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    row.id
+}
+
+/// Stages an outbound AI request or high-stakes side-effect through all 4 deterministic SSA safety gates.
+pub fn stage_airlock_action(
+    input: StageActionInput,
+) -> StageOutcome needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_agent = if input.agent.trim().is_empty() { "ai" } else { input.agent.trim() }
+    let clean_cat = if input.category.trim().is_empty() { "api_call" } else { ascii_lower(input.category.trim()) }
+    let clean_svc = ascii_lower(input.service_name.trim())
+    let clean_method = if input.method.trim().is_empty() { "POST" } else { ascii_upper(input.method.trim()) }
+    let clean_url = input.target_url.trim()
+    let clean_payload = input.payload.clone()
+    let cost = input.cost_cents
+    let stamp = now_rfc3339()
+
+    // Gate 0: Global Panic Lockdown & negative-cost anti-tamper check
+    if is_lockdown()? {
+        let reason = "Global Panic Lockdown is active — all AI outbound actions are frozen"
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat.clone(),
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url.clone(),
+            payload: "[REDACTED_DURING_LOCKDOWN]",
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: reason.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: if clean_url.is_empty() { "airlock://${clean_cat}" } else { clean_url },
+            verdict: "BLOCKED",
+            detail: reason.clone(),
+        })?
+        return .Blocked { action_id: aid, reason }
+    }
+
+    if cost < 0i64 {
+        let reason = "Negative cost_cents (${cost}) is forbidden"
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat.clone(),
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url,
+            payload: "",
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: reason.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: "airlock://${clean_cat}",
+            verdict: "BLOCKED",
+            detail: reason.clone(),
+        })?
+        return .Blocked { action_id: aid, reason }
+    }
+
+    if clean_method != "GET" && clean_method != "POST" && clean_method != "PUT" && clean_method != "PATCH" && clean_method != "DELETE" && clean_method != "HEAD" && clean_method != "DRAFT" {
+        let reason = "Unsupported method '${clean_method}'"
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat.clone(),
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url,
+            payload: "",
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: reason.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: "airlock://${clean_cat}",
+            verdict: "BLOCKED",
+            detail: reason.clone(),
+        })?
+        return .Blocked { action_id: aid, reason }
+    }
+
+    // Gate 1: Outbound Personal-Info & Secret Leak Scrubber (runs BEFORE storing payload!)
+    if scrub_outbound_leaks(clean_url, input.home_dir) is .Some(url_leak) {
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat,
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: "[SCRUBBED_LEAK_URL]",
+            payload: "[SCRUBBED]",
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: url_leak.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: "airlock://scrubbed_url",
+            verdict: "BLOCKED",
+            detail: url_leak.clone(),
+        })?
+        return .Blocked { action_id: aid, reason: url_leak }
+    }
+    if scrub_outbound_leaks(clean_payload, input.home_dir) is .Some(body_leak) {
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat.clone(),
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url.clone(),
+            payload: "[SCRUBBED_LEAK_PAYLOAD]",
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: body_leak.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: if clean_url.is_empty() { "airlock://${clean_cat}" } else { clean_url },
+            verdict: "BLOCKED",
+            detail: body_leak.clone(),
+        })?
+        return .Blocked { action_id: aid, reason: body_leak }
+    }
+
+    // Gate 2: SSA Oxygen Timer & Write-Limit Check
+    if check_and_consume_oxygen()? is .Some(oxy_reason) {
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat.clone(),
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url.clone(),
+            payload: clean_payload,
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: oxy_reason.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: if clean_url.is_empty() { "airlock://${clean_cat}" } else { clean_url },
+            verdict: "BLOCKED",
+            detail: oxy_reason.clone(),
+        })?
+        return .Blocked { action_id: aid, reason: oxy_reason }
+    }
+
+    // Gate 3: Anti-SSA Website & Blind-Password Service Verification
+    if clean_url.is_empty() && clean_svc.is_empty() {
+        let reason = "Either target_url or service_name is required to stage an outbound action"
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat,
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: clean_url,
+            payload: clean_payload,
+            cost_cents: cost,
+            status: "BLOCKED",
+            reason: reason.clone(),
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: "airlock://empty",
+            verdict: "BLOCKED",
+            detail: reason.clone(),
+        })?
+        return .Blocked { action_id: aid, reason }
+    }
+
+    let parsed_host = if !clean_url.is_empty() {
+        match parse_and_validate_https_url(clean_url) {
+            .Ok(h) => h,
+            .Err(url_err) => {
+                let aid = insert_airlock_row(AirlockRowSpec {
+                    created_at: stamp,
+                    agent: clean_agent.clone(),
+                    category: clean_cat,
+                    service_name: clean_svc,
+                    method: clean_method,
+                    target_url: clean_url.clone(),
+                    payload: clean_payload,
+                    cost_cents: cost,
+                    status: "BLOCKED",
+                    reason: url_err.clone(),
+                    receipt_hash: "",
+                })?
+                let _ = append_audit(AuditSpec {
+                    agent: clean_agent,
+                    action: "stage_airlock",
+                    target: clean_url,
+                    verdict: "BLOCKED",
+                    detail: url_err.clone(),
+                })?
+                return .Blocked { action_id: aid, reason: url_err }
+            }
+        }
+    } else {
+        ""
+    }
+
+    // Gate 4: Blind-Service Domain Binding, Daily Budget Cap, and Auto-Approve vs Human Outbox
+    if !clean_svc.is_empty() {
+        let svc_opt = lookup_blind_service_secret_for_messenger(clean_svc)?
+        let .Some(svc) = svc_opt else {
+            let reason = "Unknown blind-password service '${clean_svc}' — add it in Nucleus.app Tab 4 first"
+            let aid = insert_airlock_row(AirlockRowSpec {
+                created_at: stamp,
+                agent: clean_agent.clone(),
+                category: clean_cat,
+                service_name: clean_svc.clone(),
+                method: clean_method,
+                target_url: clean_url,
+                payload: clean_payload,
+                cost_cents: cost,
+                status: "BLOCKED",
+                reason: reason.clone(),
+                receipt_hash: "",
+            })?
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "stage_airlock",
+                target: "service://${clean_svc}",
+                verdict: "BLOCKED",
+                detail: reason.clone(),
+            })?
+            return .Blocked { action_id: aid, reason }
+        }
+
+        let effective_url = if clean_url.is_empty() {
+            "https://${svc.allowed_host}/"
+        } else {
+            clean_url.clone()
+        }
+        if !parsed_host.is_empty() && parsed_host != svc.allowed_host {
+            let reason = "Domain mismatch: service '${clean_svc}' is locked to '${svc.allowed_host}', cannot send to '${parsed_host}'"
+            let aid = insert_airlock_row(AirlockRowSpec {
+                created_at: stamp,
+                agent: clean_agent.clone(),
+                category: clean_cat,
+                service_name: clean_svc,
+                method: clean_method,
+                target_url: effective_url.clone(),
+                payload: clean_payload,
+                cost_cents: cost,
+                status: "BLOCKED",
+                reason: reason.clone(),
+                receipt_hash: "",
+            })?
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "stage_airlock",
+                target: effective_url,
+                verdict: "BLOCKED",
+                detail: reason.clone(),
+            })?
+            return .Blocked { action_id: aid, reason }
+        }
+
+        let today = today_utc_day()
+        let base_spent = if svc.spent_day_utc == today { svc.spent_today_cents } else { 0i64 }
+        // Overflow-safe comparison (`cost > cap - base_spent`) prevents i64 addition trap on adversarial huge cost_cents!
+        if base_spent > svc.daily_budget_cents || cost > svc.daily_budget_cents - base_spent {
+            let reason = "Daily budget exceeded for '${clean_svc}': request of ${format_cents(cost)} exceeds remaining cap (${format_cents(base_spent)}/${format_cents(svc.daily_budget_cents)} spent)"
+            let aid = insert_airlock_row(AirlockRowSpec {
+                created_at: stamp,
+                agent: clean_agent.clone(),
+                category: clean_cat,
+                service_name: clean_svc,
+                method: clean_method,
+                target_url: effective_url.clone(),
+                payload: clean_payload,
+                cost_cents: cost,
+                status: "BLOCKED",
+                reason: reason.clone(),
+                receipt_hash: "",
+            })?
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "stage_airlock",
+                target: effective_url,
+                verdict: "BLOCKED",
+                detail: reason.clone(),
+            })?
+            return .Blocked { action_id: aid, reason }
+        }
+
+        if svc.require_approval == 0i64 {
+            let new_spent = base_spent + cost
+            let _ = sql"UPDATE blind_services SET spent_today_cents = $new_spent, spent_day_utc = $today WHERE service_name = $clean_svc".exec() catch {
+                e => fail Error.Sql { message: std.text.show(e) }
+            }
+            let aid = insert_airlock_row(AirlockRowSpec {
+                created_at: stamp.clone(),
+                agent: clean_agent.clone(),
+                category: clean_cat,
+                service_name: clean_svc.clone(),
+                method: clean_method,
+                target_url: effective_url.clone(),
+                payload: clean_payload,
+                cost_cents: cost,
+                status: "APPROVED",
+                reason: "Auto-approved within daily cap (${format_cents(new_spent)}/${format_cents(svc.daily_budget_cents)})",
+                receipt_hash: "",
+            })?
+            let receipt = mint_airlock_receipt(aid, clean_agent, effective_url, cost, stamp)
+            let _ = sql"UPDATE airlock_queue SET receipt_hash = $receipt WHERE id = $aid".exec() catch {
+                e => fail Error.Sql { message: std.text.show(e) }
+            }
+            let summary = "Auto-approved '${clean_svc}' -> ${effective_url} (${format_cents(cost)})"
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "stage_airlock",
+                target: effective_url,
+                verdict: "ALLOWED",
+                detail: "${summary} [receipt:${short_hash(receipt)}]",
+            })?
+            return .ApprovedReady { action_id: aid, receipt_hash: receipt, summary }
+        }
+
+        let summary = "Queued '${clean_svc}' (${format_cents(cost)}) -> ${effective_url} for 1-click human approval in Nucleus.app"
+        let aid = insert_airlock_row(AirlockRowSpec {
+            created_at: stamp,
+            agent: clean_agent.clone(),
+            category: clean_cat,
+            service_name: clean_svc,
+            method: clean_method,
+            target_url: effective_url.clone(),
+            payload: clean_payload,
+            cost_cents: cost,
+            status: "PENDING",
+            reason: "Waiting for human approval in Nucleus.app Outbox",
+            receipt_hash: "",
+        })?
+        let _ = append_audit(AuditSpec {
+            agent: clean_agent,
+            action: "stage_airlock",
+            target: effective_url,
+            verdict: "PENDING",
+            detail: summary.clone(),
+        })?
+        return .PendingApproval { action_id: aid, summary }
+    }
+
+    // General staged action without a stored blind key (e.g., public post draft, GitHub release intent)
+    let summary = "Queued [${clean_cat}] -> ${clean_url} (${format_cents(cost)}) for 1-click human approval in Nucleus.app"
+    let aid = insert_airlock_row(AirlockRowSpec {
+        created_at: stamp,
+        agent: clean_agent.clone(),
+        category: clean_cat,
+        service_name: "",
+        method: clean_method,
+        target_url: clean_url.clone(),
+        payload: clean_payload,
+        cost_cents: cost,
+        status: "PENDING",
+        reason: "Waiting for human approval in Nucleus.app Outbox",
+        receipt_hash: "",
+    })?
+    let _ = append_audit(AuditSpec {
+        agent: clean_agent,
+        action: "stage_airlock",
+        target: clean_url,
+        verdict: "PENDING",
+        detail: summary.clone(),
+    })?
+    .PendingApproval { action_id: aid, summary }
+}
+
+/// Human decision (`approve == true` or `false`) on a `PENDING` item in the SSA Airlock Outbox.
+pub fn decide_airlock_action(
+    action_id: i64,
+    approve: bool,
+    actor: str,
+) -> AirlockAction needs { sql.Db, std.sys.Clock } fails { Error } {
+    let existing = get_airlock_action(action_id)?
+    let .Some(item) = existing else {
+        fail Error.NotFound { message: "Airlock request #${action_id} not found" }
+    }
+    if item.status != "PENDING" {
+        fail Error.Policy { message: "Airlock request #${action_id} is already '${item.status}' and cannot be re-decided" }
+    }
+
+    let stamp = now_rfc3339()
+    if !approve {
+        let _ = sql"UPDATE airlock_queue SET status = 'REJECTED', reason = 'Rejected by human owner in Nucleus' WHERE id = $action_id".exec() catch {
+            e => fail Error.Sql { message: std.text.show(e) }
+        }
+        let _ = append_audit(AuditSpec {
+            agent: actor.clone(),
+            action: "reject_airlock",
+            target: item.target_url.clone(),
+            verdict: "BLOCKED",
+            detail: "Human rejected Airlock request #${action_id} (requested by ${item.agent})",
+        })?
+        let updated = get_airlock_action(action_id)?
+        return updated ?? item
+    }
+
+    // Re-check daily budget at human approval time when bound to a blind service
+    if !item.service_name.is_empty() {
+        if lookup_blind_service_secret_for_messenger(item.service_name)? is .Some(svc) {
+            let today = today_utc_day()
+            let base_spent = if svc.spent_day_utc == today { svc.spent_today_cents } else { 0i64 }
+            if base_spent > svc.daily_budget_cents || item.cost_cents > svc.daily_budget_cents - base_spent {
+                fail Error.Policy {
+                    message: "Cannot approve #${action_id}: request of ${format_cents(item.cost_cents)} exceeds '${item.service_name}' remaining daily cap (${format_cents(base_spent)}/${format_cents(svc.daily_budget_cents)} spent)",
+                }
+            }
+            let new_spent = base_spent + item.cost_cents
+            let svc_name = item.service_name.clone()
+            let _ = sql"UPDATE blind_services SET spent_today_cents = $new_spent, spent_day_utc = $today WHERE service_name = $svc_name".exec() catch {
+                e => fail Error.Sql { message: std.text.show(e) }
+            }
+        }
+    }
+
+    let receipt = mint_airlock_receipt(action_id, item.agent, item.target_url, item.cost_cents, stamp)
+    let _ = sql"""
+        UPDATE airlock_queue
+        SET status = 'APPROVED',
+            reason = 'Approved by human owner in Nucleus',
+            receipt_hash = $receipt
+        WHERE id = $action_id
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let _ = append_audit(AuditSpec {
+        agent: actor.clone(),
+        action: "approve_airlock",
+        target: item.target_url.clone(),
+        verdict: "ALLOWED",
+        detail: "Human approved Airlock request #${action_id} [receipt:${short_hash(receipt)}]",
+    })?
+    let updated = get_airlock_action(action_id)?
+    updated ?? item
+}
+
+/// Records the outcome of a Room-2 (`nucleus_messenger`) HTTPS call on an `APPROVED` Airlock action.
+pub fn record_messenger_dispatch(
+    action_id: i64,
+    http_status: i64,
+    preview: str,
+) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let clean_preview = if preview.len() > 600u64 {
+        let end = preview.floor_char_boundary(600u64)
+        let p = ""
+        p.push(preview[0u64..end])
+        p.push("...")
+        p
+    } else {
+        preview.clone()
+    }
+    let reason_txt = "Sent online via Blind-Password Messenger (HTTP ${http_status})"
+    let _ = sql"""
+        UPDATE airlock_queue
+        SET status = 'DISPATCHED',
+            reason = $reason_txt,
+            response_status = $http_status,
+            response_preview = $clean_preview
+        WHERE id = $action_id
+    """.exec() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+    let _ = append_audit(AuditSpec {
+        agent: "nucleus_messenger",
+        action: "messenger_dispatch",
+        target: "airlock://#${action_id}",
+        verdict: "ALLOWED",
+        detail: "Dispatched blind-key HTTPS call for #${action_id} (HTTP ${http_status})",
+    })?
+}
+
+/// Looks up a single Airlock Outbox request by `action_id`.
+pub fn get_airlock_action(action_id: i64) -> Option<AirlockAction> needs { sql.Db } fails { Error } {
+    sql"""
+        SELECT id, created_at, agent, category, service_name, method, target_url,
+               payload, cost_cents, status, reason, receipt_hash, response_status, response_preview
+        FROM airlock_queue
+        WHERE id = $action_id
+    """.query_opt<AirlockAction>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Lists recent SSA Airlock Outbox requests (newest first).
+pub fn list_airlock_actions(limit: u64) -> Vec<AirlockAction> needs { sql.Db } fails { Error } {
+    let cap: i64 = if limit == 0u64 { 40i64 } else { limit.to_i64() }
+    sql"""
+        SELECT id, created_at, agent, category, service_name, method, target_url,
+               payload, cost_cents, status, reason, receipt_hash, response_status, response_preview
+        FROM airlock_queue
+        ORDER BY id DESC
+        LIMIT $cap
+    """.query_as<AirlockAction>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}
+
+/// Counts `PENDING` items waiting for human approval in `Nucleus.app`.
+pub fn count_pending_airlock() -> i64 needs { sql.Db } fails { Error } {
+    sql"SELECT count(*) FROM airlock_queue WHERE status = 'PENDING'".scalar<i64>() catch {
+        e => fail Error.Sql { message: std.text.show(e) }
+    }
+}

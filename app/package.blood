@@ -2,7 +2,7 @@
 /// Compiler-enforced capability ceiling: NO `.Net` (internet) and NO `.Process` (shell execution).
 Package {
     name: "nucleus"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "nucleus.main"
     caps: [.Clock, .Env, .Fs, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]

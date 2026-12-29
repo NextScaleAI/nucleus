@@ -29,12 +29,23 @@ test "headless GPU-free desktop GUI renders all 3 tabs, edits memories, auto-syn
         assert found.len() == 1u64
         assert found[0u64].locked == 1i64
 
-        // 2. Test 1-click Edit on an existing memory
+        // 2. Test 1-click Edit on an existing memory (including renaming its Short Key without leaving duplicates)
+        let before_count = state.facts.len()
+        let old_key = state.facts[state.selected_fact].fact_key.clone()
         apply_desktop_msg(mut state, .EditSelectedFact, mut cmds)
         assert state.show_new_fact && state.editing_existing_fact
+        state.new_key_field.set("renamed_skill_key")
         state.new_content_field.set("Updated directly via the visual Edit button")
         apply_desktop_msg(mut state, .SaveNewFact, mut cmds)
         assert !state.show_new_fact && !state.editing_existing_fact
+        assert state.facts.len() == before_count
+        let renamed_hits = nucleus_core.recall("renamed_skill_key", 5u64, "human_ui", true)?
+        assert renamed_hits.len() == 1u64
+        assert renamed_hits[0u64].fact_key == "renamed_skill_key"
+        let stale_check = nucleus_core.list_facts(true)?
+        for item in stale_check {
+            assert item.fact_key != old_key
+        }
 
         // 3. Simulate an external AI (Claude over MCP) saving a new memory while Nucleus.app is open,
         //    and verify AutoSyncTick detects the new audit_id and refreshes DesktopState automatically!
@@ -80,6 +91,95 @@ test "headless GPU-free desktop GUI renders all 3 tabs, edits memories, auto-syn
         apply_desktop_msg(mut state, .ToggleLockdown, mut cmds)
         assert state.stats.lockdown
         let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+
+        // Lift lockdown and test Tab 4 (SSA Airlock & Oxygen):
+        // - Render seeded PENDING & BLOCKED outbox cards
+        // - Add a Blind-Password Online Service visually (verifying dollar-to-cents "$12.50" -> 1250 parsing!)
+        // - Toggle Online Messenger ON/OFF
+        // - Arm/Renew Oxygen Countdown Timer
+        // - 1-click Approve the seeded PENDING OpenAI research request!
+        apply_desktop_msg(mut state, .ToggleLockdown, mut cmds)
+        assert !state.stats.lockdown
+
+        apply_desktop_msg(mut state, .PickTab { tab: 3u64 }, mut cmds)
+        assert state.active_tab == 3u64
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        assert state.stats.pending_airlock == 1i64
+
+        // Open "+ Add Blind Password" form and save a service with "$12.50" daily budget
+        apply_desktop_msg(mut state, .ToggleServiceForm, mut cmds)
+        assert state.show_service_form
+        state.svc_name_field.set("arxiv_helper")
+        state.svc_host_field.set("export.arxiv.org")
+        state.svc_secret_field.set("gui_blind_key_secret_5511")
+        state.svc_cap_field.set("$12.50")
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        apply_desktop_msg(mut state, .SaveBlindService, mut cmds)
+        assert !state.show_service_form
+        assert state.services.len() == 2u64
+        let found_arxiv = false
+        for sv in state.services {
+            assert !sv.secret_mask.contains("gui_blind_key_secret_5511")
+            if sv.service_name == "arxiv_helper" {
+                found_arxiv = true
+                assert sv.daily_budget_cents == 1250i64
+            }
+        }
+        assert found_arxiv
+
+        // Toggle Online Messenger switch ON then back OFF
+        assert !state.oxygen.messenger_enabled
+        apply_desktop_msg(mut state, .ToggleMessengerSwitch, mut cmds)
+        assert state.oxygen.messenger_enabled
+        apply_desktop_msg(mut state, .ToggleMessengerSwitch, mut cmds)
+        assert !state.oxygen.messenger_enabled
+
+        // Arm 8h Oxygen preset and Renew
+        apply_desktop_msg(mut state, .ArmOxygenPreset { ttl_secs: 28800i64, max_writes: 150i64 }, mut cmds)
+        assert state.oxygen.enabled && state.oxygen.max_writes == 150i64
+        apply_desktop_msg(mut state, .RenewOxygen, mut cmds)
+
+        // Select the PENDING request in Tab 4 Outbox and click Approve!
+        for idx in 0u64..state.airlock_items.len() {
+            if state.airlock_items[idx].status == "PENDING" {
+                apply_desktop_msg(mut state, .SelectAirlock { idx }, mut cmds)
+            }
+        }
+        apply_desktop_msg(mut state, .ApproveSelectedAirlock, mut cmds)
+        assert state.stats.pending_airlock == 0i64
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+
+        // Test new v0.3.0 UI enhancements:
+        // - Topic filter chips on Tab 1 (All -> Skills -> Boundaries -> All)
+        // - Folder Quick-Preset button on Tab 3 (`~/Documents`)
+        // - Outbox status filter pills, 1-click Blind Service Edit loader, and "Test Rogue SSA Block" button on Tab 4
+        apply_desktop_msg(mut state, .PickTab { tab: 0u64 }, mut cmds)
+        apply_desktop_msg(mut state, .PickTopicFilter { idx: 1u64 }, mut cmds)
+        assert state.topic_filter_idx == 1u64
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+        apply_desktop_msg(mut state, .PickTopicFilter { idx: 0u64 }, mut cmds)
+
+        apply_desktop_msg(mut state, .PrefillRulePath {
+            path: "~/Desktop",
+            policy_idx: 2u64,
+            note: "Desktop files — AI read-only",
+        }, mut cmds)
+        assert state.active_tab == 2u64
+        assert state.rule_folder_field.value == "~/Desktop" && state.rule_policy_idx == 2u64
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+
+        apply_desktop_msg(mut state, .JumpToOutbox, mut cmds)
+        assert state.active_tab == 3u64 && state.airlock_filter_idx == 1u64
+        apply_desktop_msg(mut state, .LoadBlindServiceToForm { idx: 0u64 }, mut cmds)
+        assert state.show_service_form && state.svc_cap_field.value == "12.50"
+        apply_desktop_msg(mut state, .ToggleServiceForm, mut cmds)
+
+        let before_blocked = state.stats.blocked_count
+        apply_desktop_msg(mut state, .SimulateRogueSsaAttack, mut cmds)
+        assert state.stats.blocked_count == before_blocked + 1i64
+        apply_desktop_msg(mut state, .PickAirlockFilter { idx: 3u64 }, mut cmds)
+        let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_desktop_gui)
+
         assert nucleus_core.verify_audit_chain()?
     }
 }

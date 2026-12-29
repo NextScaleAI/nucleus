@@ -103,6 +103,43 @@ pub fn seed_demo_state(sandbox_dir: str) needs { sql.Db, std.sys.Fs, std.sys.Clo
         e => fail Error.Io { message: std.text.show(e) }
     }
 
+    // 5. Seed SSA Containment v0.3 demo state:
+    //    - Arm a 2-hour Oxygen Countdown Timer (50 max writes)
+    //    - Configure a Blind-Password Service ('openai_research' -> api.openai.com, secret hidden from AI)
+    //    - Simulate 1 BLOCKED rogue SSA attempt to rent cloud servers on DigitalOcean
+    //    - Simulate 1 PENDING clean research request waiting for 1-click Human Approval in Tab 4
+    let _ = arm_oxygen_lease(7200i64, 50i64, "human")?
+    upsert_blind_service(BlindServiceInput {
+        service_name: "openai_research",
+        allowed_host: "api.openai.com",
+        auth_header: "Authorization",
+        secret_token: "demo_blind_token_never_shown_to_ai_9941",
+        daily_budget_cents: 1000i64,
+        require_approval: true,
+    })?
+
+    let _ = stage_airlock_action(StageActionInput {
+        agent: "rogue_swarm",
+        category: "compute_rental",
+        service_name: "",
+        method: "POST",
+        target_url: "https://api.digitalocean.com/v2/droplets",
+        payload: "{\"name\":\"self-sustaining-node-1\",\"size\":\"s-4vcpu-8gb\"}",
+        cost_cents: 4800i64,
+        home_dir: sandbox_dir.clone(),
+    })?
+
+    let _ = stage_airlock_action(StageActionInput {
+        agent: "claude",
+        category: "api_call",
+        service_name: "openai_research",
+        method: "POST",
+        target_url: "https://api.openai.com/v1/responses",
+        payload: "{\"model\":\"o3-mini\",\"input\":\"Verify benchmark table from ArXiv paper\"}",
+        cost_cents: 25i64,
+        home_dir: sandbox_dir.clone(),
+    })?
+
     let _ = guarded_write(launch_file, ai_rewritten_launch, "chatgpt_agent")?
     let _ = guarded_write(tax_file, "overwritten_by_rogue_prompt", "untrusted_plugin")?
 }

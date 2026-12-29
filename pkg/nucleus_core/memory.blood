@@ -111,6 +111,19 @@ pub fn remember(
         }
     }
 
+    if !as_human {
+        if check_and_consume_oxygen()? is .Some(oxy_reason) {
+            let _ = append_audit(AuditSpec {
+                agent: clean_agent,
+                action: "remember",
+                target: "memory://$clean_key",
+                verdict: "BLOCKED",
+                detail: oxy_reason.clone(),
+            })?
+            return .BlockedLockdown { reason: oxy_reason }
+        }
+    }
+
     let stamp = now_rfc3339()
     let lock_val: i64 = if as_human {
         match existing {
@@ -281,13 +294,24 @@ pub fn briefing(for_agent: str) -> str needs { sql.Db, std.sys.Clock } fails { E
     let facts = list_facts(false)?
     let rules = list_rules()?
     let locked_down = is_lockdown()?
+    let oxy = get_oxygen_status()?
+    let services = list_blind_services()?
 
     let out = "# NUCLEUS HUMAN BRIEFING (Air-Gapped Personal AI Kernel)\n"
     if locked_down {
-        out.push("STATUS: GLOBAL PANIC LOCKDOWN ACTIVE (Read-only; all writes & memory mutations blocked).\n\n")
+        out.push("STATUS: GLOBAL PANIC LOCKDOWN ACTIVE (Read-only; all writes & memory mutations blocked).\n")
+    } else if oxy.enabled && oxy.expired {
+        out.push("STATUS: OXYGEN LEASE EXPIRED (Read-only; renew Oxygen Timer in Nucleus.app to resume AI writes).\n")
     } else {
-        out.push("STATUS: Shield Active (Compile-time guaranteed: NO .Net, NO .Process).\n\n")
+        out.push("STATUS: Shield Active (Compile-time guaranteed: NO .Net, NO .Process).\n")
     }
+    if oxy.enabled {
+        let timer_part = if oxy.has_deadline { format_duration_brief(oxy.remaining_secs) } else { "no time cap" }
+        let writes_part = if oxy.max_writes > 0i64 { "${oxy.used_writes}/${oxy.max_writes} writes" } else { "${oxy.used_writes} writes" }
+        out.push("SSA OXYGEN LEASE: ${timer_part} remaining (${writes_part}).\n")
+    }
+    let msg_mode = if oxy.messenger_enabled { "ON (Approved Blind-Key Websites Only)" } else { "OFF (100% Air-Gapped)" }
+    out.push("ONLINE MESSENGER: ${msg_mode} (${services.len()} blind-key service(s)).\n\n")
 
     out.push("## Shared Human Memory Spine (${facts.len()} visible facts)\n")
     if facts.is_empty() {
@@ -315,6 +339,59 @@ pub fn briefing(for_agent: str) -> str needs { sql.Db, std.sys.Clock } fails { E
             target: "kernel://briefing",
             verdict: "ALLOWED",
             detail: "Delivered ${facts.len()} facts and ${rules.len()} boundary rules",
+        })?
+    }
+    out
+}
+
+priv fn is_skill_or_rule_fact(f: Fact) -> bool {
+    f.topic == "Skills"
+        || f.topic == "Preferences"
+        || f.topic == "Boundaries"
+        || f.topic == "Identity"
+        || f.fact_key.ends_with("_skill")
+}
+
+/// Compiles all active portable skills, preferences, identity rules, and hard boundaries loaded in Nucleus.
+pub fn skills_briefing(for_agent: str) -> str needs { sql.Db, std.sys.Clock } fails { Error } {
+    let all_facts = list_facts(false)?
+    let selected = Vec.new<Fact>()
+    for f in all_facts {
+        if is_skill_or_rule_fact(f) {
+            selected.push(f.clone())
+        }
+    }
+
+    let out = "# NUCLEUS ACTIVE SKILLS & HUMAN RULES\n"
+    if is_lockdown()? {
+        out.push("STATUS: GLOBAL PANIC LOCKDOWN ACTIVE (Read-only; all writes & memory mutations blocked).\n\n")
+    } else {
+        out.push("STATUS: Active across all connected AIs (apply locked rules/preferences automatically; run on-demand protocol skills only when requested).\n\n")
+    }
+
+    out.push("## Loaded Skills, Preferences & Behavioral Rules (${selected.len()} active)\n")
+    if selected.is_empty() {
+        out.push("- (No skills or behavioral rules loaded yet)\n")
+    } else {
+        for item in selected {
+            let pin = if item.locked != 0i64 { " [LOCKED]" } else { "" }
+            out.push("- [${item.topic}] ${item.fact_key}${pin}: ${item.content} (via ${item.source_agent})\n")
+        }
+    }
+
+    if !for_agent.is_empty() && for_agent != "human_ui" {
+        for matched in selected {
+            let fid = matched.id
+            let _ = sql"UPDATE facts SET recall_count = recall_count + 1 WHERE id = $fid".exec() catch {
+                e => fail Error.Sql { message: std.text.show(e) }
+            }
+        }
+        let _ = append_audit(AuditSpec {
+            agent: for_agent.clone(),
+            action: "skills_briefing",
+            target: "kernel://skills",
+            verdict: "ALLOWED",
+            detail: "Delivered ${selected.len()} active skill and rule item(s)",
         })?
     }
     out

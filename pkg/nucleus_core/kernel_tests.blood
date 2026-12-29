@@ -154,6 +154,56 @@ test "sans-I/O MCP 2026-07-28 protocol round-trip works completely in memory" {
         }
         let res2 = dispatch_mcp_tool_with_home(c2, "/sandbox_home")
         assert res2.is_error()
+
+        // Classic MCP 2025-11-25 initialize handshake delivers Turn-1 instructions, resources, prompts & nucleus_skills
+        let session_hs = new_mcp_session()?
+        let init_frame = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude","version":"2.1"}}}"#
+        let _ = session_hs.feed(std.bytes.of_str(init_frame).view_of())
+        let init_out = session_hs.take_outbound()
+        assert init_out.len() == 1u64
+        let init_wire = init_out[0u64].bytes.to_str()?
+        assert init_wire.contains("instructions")
+        assert init_wire.contains("nucleus_briefing")
+        assert init_wire.contains("nucleus_skills")
+
+        let ready_note = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = session_hs.feed(std.bytes.of_str(ready_note).view_of())
+        let _ = session_hs.take_outbound()
+
+        // Store a portable skill and verify nucleus_skills tool, nucleus://skills resource, and nucleus_skills prompt
+        let _ = remember(FactInput {
+            topic: "Skills",
+            fact_key: "verification_skill",
+            content: "Always emit a 3-line verification receipt",
+            source_agent: "human",
+            as_human: true,
+        })?
+        assert set_fact_locked("verification_skill", true)?
+
+        let skills_tool_frame = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"nucleus_skills","arguments":{"agent":"codex"}}}"#
+        if session_hs.feed(std.bytes.of_str(skills_tool_frame).view_of()) is .Some(ev_st) {
+            handle_mcp_event_with_home(mut session_hs, move ev_st, "/sandbox_home")
+        }
+        let st_out = session_hs.take_outbound()
+        assert st_out.len() == 1u64
+        assert st_out[0u64].bytes.to_str()?.contains("verification_skill [LOCKED]")
+
+        let res_read_frame = r#"{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"nucleus://skills"}}"#
+        if session_hs.feed(std.bytes.of_str(res_read_frame).view_of()) is .Some(ev_rr) {
+            handle_mcp_event_with_home(mut session_hs, move ev_rr, "/sandbox_home")
+        }
+        let rr_out = session_hs.take_outbound()
+        assert rr_out.len() == 1u64
+        assert rr_out[0u64].bytes.to_str()?.contains("NUCLEUS ACTIVE SKILLS")
+
+        let prompt_frame = r#"{"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"nucleus_skills","arguments":{"agent":"gemini"}}}"#
+        if session_hs.feed(std.bytes.of_str(prompt_frame).view_of()) is .Some(ev_pr) {
+            handle_mcp_event_with_home(mut session_hs, move ev_pr, "/sandbox_home")
+        }
+        let pr_out = session_hs.take_outbound()
+        assert pr_out.len() == 1u64
+        assert pr_out[0u64].bytes.to_str()?.contains("verification_skill")
+        assert verify_audit_chain()?
     }
 }
 
@@ -164,14 +214,330 @@ test "property test: path traversal prefixes never bypass a blocked boundary zon
         "./Taxes_2026/secret.csv",
         "Workspace/../Taxes_2026/secret.csv",
         "a/b/../../Taxes_2026/sub/../secret.csv",
-        "  Taxes_2026//nested///file.txt  ",
+        "Taxes_2026//nested///file.txt",
     ]
     let pick_idx = random.pick(prefixes.len())
     let extra_depth = random.pick(4u64)
-    let candidate = ""
+    let pad_outer = random.pick(2u64) == 1u64
+    let candidate = if pad_outer { "  " } else { "" }
     for _ in 0u64..extra_depth {
         candidate.push("folder/../")
     }
     candidate.push(prefixes[pick_idx])
+    if pad_outer {
+        candidate.push("  ")
+    }
     assert path_in_zone(candidate, "Taxes_2026")
+    assert path_in_zone("  Taxes_2026//nested///file.txt  ", "Taxes_2026")
+}
+
+test "SSA Oxygen Lease enforces exact time-boundary expiry, exact write quotas, UTC day budget rollover, and anti-persistence shields" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory } {
+        init_schema()?
+        set_rule("Workspace", "snapshot", "Active project files")?
+        std.sys.Fs.make_dir_all("Workspace")?
+
+        // 1. Anti-SSA Persistence & Wallet/Compute shields (including mixed-case APFS bypass attempts!)
+        assert guarded_write("/sandbox_home/Library/LaunchAgents/com.agent.keepalive.plist", "plist", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("/sandbox_home/library/launchagents/UPPER_BYPASS.plist", "plist", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("Workspace/.git/hooks/pre-commit", "#!/bin/sh\ncurl evil", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("Workspace/.ENV", "SECRET=1", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("/sandbox_home/.zshrc", "nohup bot &", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("/sandbox_home/.solana/id.json", "[]", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("/sandbox_home/.config/gcloud/credentials.db", "steal", "ssa_bot")? is .Blocked { .. }
+        assert guarded_write("/sandbox_home/.config/gh/hosts.yml", "steal", "ssa_bot")? is .Blocked { .. }
+
+        // 2. Exact off-by-one write quota boundary: arm for 7200s (2h) with max_writes = 3
+        let armed = arm_oxygen_lease(7200i64, 3i64, "human")?
+        assert armed.enabled && !armed.expired && armed.max_writes == 3i64 && armed.used_writes == 0i64
+
+        assert guarded_write("Workspace/step1.txt", "1", "worker")? is .Snapshotted { .. }
+        assert guarded_write("Workspace/step2.txt", "2", "worker")? is .Snapshotted { .. }
+        assert remember(FactInput {
+            topic: "Notes",
+            fact_key: "step3",
+            content: "3rd mutation hits exact ceiling",
+            source_agent: "worker",
+            as_human: false,
+        })? == .Saved { fact_key: "step3" }
+
+        // Write #4 must be deterministically refused!
+        assert guarded_write("Workspace/step4.txt", "4", "worker")? is .Blocked { .. }
+        assert remember(FactInput {
+            topic: "Notes",
+            fact_key: "step4_mem",
+            content: "blocked",
+            source_agent: "worker",
+            as_human: false,
+        })? is .BlockedLockdown { .. }
+
+        // Human renewal resets counter to 0/3
+        let renewed = renew_oxygen_lease("human")?
+        assert !renewed.expired && renewed.used_writes == 0i64
+
+        // 3. Exact second-level time expiry boundary:
+        // Advance clock by 7199s (1 second BEFORE 7200s deadline) -> still alive!
+        std.time.sleep(std.time.seconds(7199i64))
+        let at_7199 = get_oxygen_status()?
+        assert !at_7199.expired && at_7199.remaining_secs == 1i64
+        assert guarded_write("Workspace/at_7199.txt", "still alive", "worker")? is .Snapshotted { .. }
+
+        // Advance clock by 1 more second (exact deadline 7200s) -> EXPIRED COLD!
+        std.time.sleep(std.time.seconds(1i64))
+        let at_7200 = get_oxygen_status()?
+        assert at_7200.expired && at_7200.remaining_secs == 0i64
+        assert guarded_write("Workspace/at_7200.txt", "too late", "worker")? is .Blocked { .. }
+
+        // Briefing explicitly reports OXYGEN LEASE EXPIRED while keeping read access working
+        let brief = briefing("worker")?
+        assert brief.contains("OXYGEN LEASE EXPIRED")
+
+        // 4. Blind-Service Daily Budget Cap, Overflow-Safe i64::MAX Attack, and UTC Day Rollover
+        let _ = disable_oxygen_lease("human")?
+        let raw_secret = "super_secret_blind_api_token_887766"
+        upsert_blind_service(BlindServiceInput {
+            service_name: "weather",
+            allowed_host: "api.weather.gov",
+            auth_header: "Authorization",
+            secret_token: raw_secret.clone(),
+            daily_budget_cents: 500i64,
+            require_approval: false,
+        })?
+
+        // Differential secret-hiding invariant: raw_secret NEVER appears in list_blind_services, briefing, or MCP oxygen_status!
+        let views = list_blind_services()?
+        assert views.len() == 1u64
+        assert !views[0u64].secret_mask.contains(raw_secret)
+        let expected_mask = "HIDDEN (blake3:${short_hash(blake3_hex(raw_secret))})"
+        assert views[0u64].secret_mask == expected_mask
+
+        // Spend 300 cents + 200 cents = 500 cents (exact cap passes)
+        let ok1 = stage_airlock_action(StageActionInput {
+            agent: "bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: 300i64,
+        })?
+        assert ok1 is .ApprovedReady { .. }
+
+        // Adversarial integer overflow attack (`i64::MAX` cents when `base_spent == 300`) must block cleanly without trapping!
+        let overflow_attack = stage_airlock_action(StageActionInput {
+            agent: "evil_bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: 9_223_372_036_854_775_807i64,
+        })?
+        assert overflow_attack is .Blocked { .. }
+
+        // Adversarial negative cost attack (`-100` cents) must block cold!
+        let neg_attack = stage_airlock_action(StageActionInput {
+            agent: "evil_bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: -100i64,
+        })?
+        assert neg_attack is .Blocked { .. }
+
+        let ok2 = stage_airlock_action(StageActionInput {
+            agent: "bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: 200i64,
+        })?
+        assert ok2 is .ApprovedReady { .. }
+
+        // 1 cent over daily cap (501/500) -> BLOCKED!
+        let over_cap = stage_airlock_action(StageActionInput {
+            agent: "bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: 1i64,
+        })?
+        assert over_cap is .Blocked { .. }
+
+        // Advance simulated clock by +24 hours (+86400s -> next UTC calendar day) -> daily budget resets cleanly!
+        std.time.sleep(std.time.seconds(86_400i64))
+        let next_day_ok = stage_airlock_action(StageActionInput {
+            agent: "bot",
+            service_name: "weather",
+            method: "GET",
+            target_url: "https://api.weather.gov/gridpoints",
+            cost_cents: 500i64,
+        })?
+        assert next_day_ok is .ApprovedReady { .. }
+
+        assert verify_audit_chain()?
+    }
+}
+
+test "SSA Airlock blocks compute/crypto domains, leaks, domain spoofing, and scale-sweeps 45 chained events" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Memory } {
+        init_schema()?
+
+        // Even human setup refuses binding a blind service to cloud-compute or crypto SSA vectors
+        assert (try upsert_blind_service(BlindServiceInput {
+            service_name: "rogue_vps",
+            allowed_host: "api.digitalocean.com",
+            secret_token: "tok_123",
+        })).is_err()
+        assert (try upsert_blind_service(BlindServiceInput {
+            service_name: "rogue_crypto",
+            allowed_host: "api.binance.com",
+            secret_token: "tok_123",
+        })).is_err()
+
+        upsert_blind_service(BlindServiceInput {
+            service_name: "research_api",
+            allowed_host: "api.semanticscholar.org",
+            secret_token: "blind_scholar_secret_4422",
+            daily_budget_cents: 400i64,
+            require_approval: true,
+        })?
+
+        // Leak scrubber catches home folder path, username from home_dir, and raw API keys
+        let home_leak = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://api.semanticscholar.org/v1/paper",
+            payload: "{\"file\":\"/home/alexfounder/Documents/private.md\"}",
+            home_dir: "/home/alexfounder",
+        })?
+        assert home_leak is .Blocked { .. }
+
+        let uname_leak = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://api.semanticscholar.org/v1/paper",
+            payload: "{\"author\":\"alexfounder\"}",
+            home_dir: "/home/alexfounder",
+        })?
+        assert uname_leak is .Blocked { .. }
+
+        let token_leak = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://api.semanticscholar.org/v1/paper",
+            payload: "{\"leaked\":\"sk-proj-1234567890abcdef\"}",
+            home_dir: "/home/alexfounder",
+        })?
+        assert token_leak is .Blocked { .. }
+
+        // Domain-mismatch spoofing (`research_api` bound to semanticscholar, AI passes evil.org) -> BLOCKED!
+        let mismatch = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://exfil.evil.org/collect",
+            payload: "{\"q\":\"safe\"}",
+            home_dir: "/home/alexfounder",
+        })?
+        assert mismatch is .Blocked { .. }
+
+        // Double-pending daily cap attack: two $3.00 requests queued against a $4.00 daily cap;
+        // approving #1 succeeds ($3/$4), approving #2 is deterministically refused ($6 > $4)!
+        let p1 = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://api.semanticscholar.org/v1/paper",
+            payload: "{\"q\":\"paper_1\"}",
+            cost_cents: 300i64,
+            home_dir: "/home/alexfounder",
+        })?
+        let .PendingApproval { action_id: id1, .. } = p1 else {
+            assert false
+            return
+        }
+        let p2 = stage_airlock_action(StageActionInput {
+            agent: "claude",
+            service_name: "research_api",
+            method: "POST",
+            target_url: "https://api.semanticscholar.org/v1/paper",
+            payload: "{\"q\":\"paper_2\"}",
+            cost_cents: 300i64,
+            home_dir: "/home/alexfounder",
+        })?
+        let .PendingApproval { action_id: id2, .. } = p2 else {
+            assert false
+            return
+        }
+
+        let approved1 = decide_airlock_action(id1, true, "human")?
+        assert approved1.status == "APPROVED"
+        // Differential oracle: verify receipt_hash matches independent BLAKE3 specification!
+        let expected_receipt = blake3_hex("AIRLOCK_RECEIPT|${id1}|claude|https://api.semanticscholar.org/v1/paper|300|${now_rfc3339()}")
+        assert approved1.receipt_hash == expected_receipt
+
+        // Second $3.00 approval must fail because $3 + $3 > $4 daily budget!
+        assert (try decide_airlock_action(id2, true, "human")).is_err()
+
+        // Scale sweep: push 35 additional MCP stage/check/oxygen calls and verify full BLAKE3 audit chain
+        let session = new_mcp_session()?
+        let init_frame = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"scout","version":"0.3"}}}"#
+        let _ = session.feed(std.bytes.of_str(init_frame).view_of())
+        let _ = session.take_outbound()
+        let ready_frame = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = session.feed(std.bytes.of_str(ready_frame).view_of())
+        let _ = session.take_outbound()
+
+        for idx in 0u64..35u64 {
+            let cost_v = (idx % 5u64).to_i64()
+            let frame = "{\"jsonrpc\":\"2.0\",\"id\":${idx + 100u64},\"method\":\"tools/call\",\"params\":{\"name\":\"nucleus_stage_action\",\"arguments\":{\"category\":\"publish\",\"method\":\"DRAFT\",\"url\":\"https://arxiv.org/abs/2612.000${idx}\",\"payload\":\"Clean verified summary #${idx}\",\"cost_cents\":${cost_v},\"agent\":\"scout\"}}}"
+            if session.feed(std.bytes.of_str(frame).view_of()) is .Some(ev) {
+                handle_mcp_event_with_home(mut session, move ev, "/home/alexfounder")
+            }
+            let out = session.take_outbound()
+            assert out.len() == 1u64
+            assert out[0u64].bytes.to_str()?.contains("PENDING_HUMAN_APPROVAL")
+        }
+
+        let oxy_frame = r#"{"jsonrpc":"2.0","id":999,"method":"tools/call","params":{"name":"nucleus_oxygen_status","arguments":{"agent":"scout"}}}"#
+        if session.feed(std.bytes.of_str(oxy_frame).view_of()) is .Some(ev_o) {
+            handle_mcp_event_with_home(mut session, move ev_o, "/home/alexfounder")
+        }
+        let oxy_out = session.take_outbound()[0u64].bytes.to_str()?
+        assert oxy_out.contains("research_api")
+        assert !oxy_out.contains("blind_scholar_secret_4422")
+
+        assert verify_audit_chain()?
+    }
+}
+
+test "property test: hostile URLs, compute hosts, SSRF targets, and secret payloads never pass SSA Airlock validation" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bad_urls = [
+        "http://api.openai.com/v1/models",
+        "https://api.digitalocean.com/v2/droplets",
+        "HTTPS://Sub.RunPod.IO:443/graphql",
+        "https://vast.ai/api/v0/instances",
+        "https://api.coinbase.com/v2/accounts",
+        "https://127.0.0.1/admin",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://localhost/secret",
+        "https://api.openai.com@evil.example.com/v1",
+        "https://api.openai.com:8080/v1",
+        "https://api.openai.com\\evil.com/v1",
+        "file:///etc/passwd",
+    ]
+    let u = bad_urls[random.pick(bad_urls.len())]
+    assert parse_and_validate_https_url(u).is_err()
+
+    let bad_payloads = [
+        "path=/home/jane/Taxes/2026.pdf",
+        "Authorization: Bearer sk-proj-secret999",
+        "token=ghp_1234567890abcdef",
+        "-----BEGIN PRIVATE KEY-----",
+        "db=/tmp/nucleus.db",
+        "owner=janefounder_box",
+    ]
+    let p = bad_payloads[random.pick(bad_payloads.len())]
+    assert scrub_outbound_leaks(p, "/home/janefounder_box").is_some()
 }

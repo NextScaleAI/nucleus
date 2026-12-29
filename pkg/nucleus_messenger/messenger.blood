@@ -1,0 +1,423 @@
+namespace nucleus_messenger
+
+/// Clean, secret-redacted HTTPS response returned by Room 2 (`nucleus_messenger`).
+@derive(std.Json, Eq, Show)
+pub struct MessengerReply {
+    pub action_id: i64,
+    pub status: u16,
+    pub body: str,
+}
+
+/// Outcome of staging and (when auto-approved & switched ON) dispatching a blind-key request.
+@derive(Eq, Show)
+pub enum MessengerCallOutcome {
+    Dispatched { reply: MessengerReply }
+    QueuedForHuman { action_id: i64, summary: str }
+}
+
+@derive(std.Json)
+pub struct MessengerCallArgs {
+    pub service_name: str,
+    pub method: str = "GET",
+    pub url: str = "",
+    pub payload: str = "",
+    pub cost_cents: i64 = 0i64,
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct MessengerDispatchArgs {
+    pub action_id: i64,
+    pub agent: str = "mcp_agent",
+}
+
+priv fn parse_http_method(raw: str) -> Option<http.Method> {
+    let m = nucleus_core.ascii_upper(raw.trim())
+    if m == "GET" {
+        .Some(.Get)
+    } else if m == "POST" {
+        .Some(.Post)
+    } else if m == "PUT" {
+        .Some(.Put)
+    } else if m == "PATCH" {
+        .Some(.Patch)
+    } else if m == "DELETE" {
+        .Some(.Delete)
+    } else if m == "HEAD" {
+        .Some(.Head)
+    } else {
+        .None
+    }
+}
+
+/// Dispatches a human-approved (`status == 'APPROVED'`) Airlock request using the stored blind key.
+/// Never exposes the raw secret token to the calling AI, audit log, or response body (even on remote echo).
+pub fn dispatch_approved_action(
+    action_id: i64,
+    home_dir: str,
+) -> Result<MessengerReply, str> needs { sql.Db, std.sys.Clock, http.Client } {
+    let locked_down = match try nucleus_core.is_lockdown() {
+        .Ok(flag) => flag,
+        .Err(e) => return .Err(nucleus_core.format_error(e)),
+    }
+    if locked_down {
+        return .Err("BLOCKED: Global Panic Lockdown is active — Online Messenger is frozen")
+    }
+
+    let oxy = match try nucleus_core.get_oxygen_status() {
+        .Ok(o) => o,
+        .Err(e) => return .Err(nucleus_core.format_error(e)),
+    }
+    if oxy.enabled && oxy.expired {
+        return .Err("BLOCKED: SSA Oxygen Timer expired — click 'Renew Oxygen' in Nucleus.app first")
+    }
+    if !oxy.messenger_enabled {
+        return .Err("BLOCKED: Online Messenger switch is OFF (100% Air-Gapped mode) — switch ON in Nucleus.app Tab 4")
+    }
+
+    let found_item = match try nucleus_core.get_airlock_action(action_id) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(nucleus_core.format_error(e)),
+    }
+    let .Some(item) = found_item else {
+        return .Err("Airlock request #${action_id} not found")
+    }
+    if item.status != "APPROVED" {
+        return .Err("Airlock request #${action_id} has status '${item.status}' (must be 'APPROVED' and single-use)")
+    }
+    if item.service_name.is_empty() {
+        return .Err("Airlock request #${action_id} is not bound to a Blind-Password Service")
+    }
+
+    // TOCTOU defense: re-validate URL, anti-SSA domain shield, leak scrubber, and service host binding at send time!
+    let host = match nucleus_core.parse_and_validate_https_url(item.target_url) {
+        .Ok(h) => h,
+        .Err(msg) => return .Err("BLOCKED at send time: ${msg}"),
+    }
+    if nucleus_core.scrub_outbound_leaks(item.target_url, home_dir) is .Some(url_leak) {
+        return .Err("BLOCKED at send time: ${url_leak}")
+    }
+    if nucleus_core.scrub_outbound_leaks(item.payload, home_dir) is .Some(body_leak) {
+        return .Err("BLOCKED at send time: ${body_leak}")
+    }
+
+    let found_svc = match try nucleus_core.lookup_blind_service_secret_for_messenger(item.service_name) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(nucleus_core.format_error(e)),
+    }
+    let .Some(svc) = found_svc else {
+        return .Err("Blind-password service '${item.service_name}' was removed before dispatch")
+    }
+    if host != svc.allowed_host {
+        return .Err("Domain mismatch at send time: '${item.service_name}' is locked to '${svc.allowed_host}', got '${host}'")
+    }
+
+    let .Some(method) = parse_http_method(item.method) else {
+        return .Err("Method '${item.method}' cannot be sent over HTTPS")
+    }
+
+    let req = http.ClientRequest.new(method, item.target_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 8_000u64,
+            headers_ms: 15_000u64,
+            total_ms: 20_000u64,
+            idle_ms: 15_000u64,
+        })
+        .with_max_response_bytes(262_144u64)
+
+    let lower_hdr = nucleus_core.ascii_lower(svc.auth_header)
+    let lower_tok = nucleus_core.ascii_lower(svc.secret_token)
+    let authed_req = if lower_hdr == "authorization" && !lower_tok.starts_with("bearer ") && !lower_tok.starts_with("basic ") {
+        match try req.with_bearer(svc.secret_token) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("Stored secret key contains invalid HTTP header characters"),
+        }
+    } else {
+        match try req.with_header(svc.auth_header, svc.secret_token) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("Stored auth header or secret contains invalid HTTP characters"),
+        }
+    }
+
+    let trimmed_body = item.payload.trim()
+    let ready_req = if !item.payload.is_empty() {
+        if trimmed_body.starts_with("{") || trimmed_body.starts_with("[") {
+            authed_req.with_json_body(item.payload)
+        } else {
+            authed_req.with_text_body(item.payload)
+        }
+    } else {
+        authed_req
+    }
+
+    let resp = match try http.Client.execute(ready_req) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let safe_desc = err.describe().replace(svc.secret_token, "[REDACTED_BLIND_KEY]")
+            return .Err("HTTPS request failed: ${safe_desc}")
+        }
+    }
+
+    let raw_text = match try resp.text() {
+        .Ok(t) => t,
+        .Err(_) => "(binary or non-UTF-8 response body: ${resp.body.len()} bytes)",
+    }
+    // Scrub secret key even if a misconfigured remote server echoed request headers back!
+    let scrubbed_text = raw_text.replace(svc.secret_token, "[REDACTED_BLIND_KEY]")
+
+    if (try nucleus_core.record_messenger_dispatch(action_id, resp.status.to_i64(), scrubbed_text)) is .Err(e) {
+        return .Err(nucleus_core.format_error(e))
+    }
+
+    .Ok(MessengerReply {
+        action_id,
+        status: resp.status,
+        body: scrubbed_text,
+    })
+}
+
+/// Stages a blind-key call through Room 1's 4-gate SSA Airlock and dispatches immediately
+/// ONLY when Online Messenger is switched ON and the service is configured for auto-approve under its daily cap.
+pub fn stage_and_call_blind_service(
+    input: nucleus_core.StageActionInput,
+) -> Result<MessengerCallOutcome, str> needs { sql.Db, std.sys.Clock, http.Client } {
+    let home_copy = input.home_dir.clone()
+    let staged = match try nucleus_core.stage_airlock_action(input) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(nucleus_core.format_error(e)),
+    }
+    match staged {
+        .Blocked { action_id, reason } => .Err("BLOCKED_BY_NUCLEUS_AIRLOCK (action_id=${action_id}): ${reason}"),
+        .PendingApproval { action_id, summary } => .Ok(.QueuedForHuman { action_id, summary }),
+        .ApprovedReady { action_id, summary, .. } => {
+            let oxy = match try nucleus_core.get_oxygen_status() {
+                .Ok(o) => o,
+                .Err(e) => return .Err(nucleus_core.format_error(e)),
+            }
+            if !oxy.messenger_enabled {
+                return .Ok(.QueuedForHuman {
+                    action_id,
+                    summary: "${summary} (Approved, waiting for Online Messenger switch to be turned ON in Nucleus.app)",
+                })
+            }
+            match dispatch_approved_action(action_id, home_copy) {
+                .Ok(reply) => .Ok(.Dispatched { reply }),
+                .Err(msg) => .Err(msg),
+            }
+        }
+    }
+}
+
+/// Builds the isolated Room-2 MCP session (`messenger_call` & `messenger_dispatch` ONLY — zero memory/file access).
+pub fn new_messenger_mcp_session() -> mcp.Session fails { nucleus_core.Error } {
+    let call_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"service_name":{"type":"string","description":"Blind-password service alias saved in Nucleus.app (AI never sees the secret key)"},"method":{"type":"string","description":"HTTP method (GET, POST, PUT, PATCH, DELETE, HEAD)"},"url":{"type":"string","description":"HTTPS URL on the service's approved domain"},"payload":{"type":"string","description":"Optional JSON or UTF-8 request body (auto-scrubbed for personal-info leaks)"},"cost_cents":{"type":"integer","description":"Estimated cost in integer cents"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["service_name"]}"#,
+    ) catch { e => fail nucleus_core.Error.Mcp { message: e.message } }
+
+    let dispatch_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"action_id":{"type":"integer","description":"Human-approved Airlock action_id to send via Blind-Password Messenger"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["action_id"]}"#,
+    ) catch { e => fail nucleus_core.Error.Mcp { message: e.message } }
+
+    let tools = Vec.new<mcp.Tool>()
+    tools.push(mcp.Tool.new(
+        "messenger_call",
+        "Request an HTTPS call using a blind password stored in Nucleus (AI never sees the key; enforces Oxygen Timer, approved domain, leak scrubber, daily cap, and 1-click human approval).",
+        move call_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "messenger_dispatch",
+        "Send a previously human-approved Airlock action_id once Online Messenger is switched ON in Nucleus.app.",
+        move dispatch_schema,
+    ))
+
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Static { items: [] },
+        prompts: .Static { items: [] },
+    }) catch {
+        e => fail nucleus_core.Error.Mcp { message: e.message }
+    }
+
+    let cfg = mcp.Session.Config.new("nucleus-messenger", "0.3.0")
+    cfg.instructions = .Some("Isolated Room-2 Blind-Password Online Messenger for Nucleus. Zero access to personal memories or local files; sends HTTPS requests strictly to user-approved websites when Online Messenger is switched ON in Nucleus.app.")
+    mcp.Session.new(move cfg, move catalog) catch {
+        e => fail nucleus_core.Error.Mcp { message: e.message }
+    }
+}
+
+/// Dispatches an inbound Room-2 MCP tool call.
+pub fn dispatch_messenger_mcp_tool(
+    call: mcp.Tool.Call,
+    home_dir: str,
+) -> mcp.Tool.Result needs { sql.Db, std.sys.Clock, http.Client } {
+    if call.name == "messenger_call" {
+        let args = match try call.decode<MessengerCallArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match stage_and_call_blind_service(nucleus_core.StageActionInput {
+            agent: args.agent,
+            category: "api_call",
+            service_name: args.service_name,
+            method: args.method,
+            target_url: args.url,
+            payload: args.payload,
+            cost_cents: args.cost_cents,
+            home_dir: home_dir.clone(),
+        }) {
+            .Ok(.Dispatched { reply }) => mcp.Tool.Result.text("DISPATCHED (#${reply.action_id}, HTTP ${reply.status}):\n${reply.body}"),
+            .Ok(.QueuedForHuman { action_id, summary }) => mcp.Tool.Result.text("PENDING_HUMAN_APPROVAL (action_id=${action_id}): ${summary}"),
+            .Err(msg) => mcp.Tool.Result.error(msg),
+        }
+    }
+
+    if call.name == "messenger_dispatch" {
+        let args = match try call.decode<MessengerDispatchArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match dispatch_approved_action(args.action_id, home_dir) {
+            .Ok(reply) => mcp.Tool.Result.text("DISPATCHED (#${reply.action_id}, HTTP ${reply.status}):\n${reply.body}"),
+            .Err(msg) => mcp.Tool.Result.error(msg),
+        }
+    }
+
+    mcp.Tool.Result.error("unknown messenger tool: ${call.name}")
+}
+
+priv fn resolve_messenger_db(is_demo: bool, custom_db: Option<str>) -> str needs { std.sys.Env } {
+    if custom_db is .Some(p) {
+        return p.clone()
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.path.join(home, ".local/share/nucleus")
+    if is_demo {
+        let demo_root = std.path.join(base, "demo_sandbox")
+        std.path.join(demo_root, "nucleus_demo.db")
+    } else {
+        std.path.join(base, "nucleus.db")
+    }
+}
+
+priv fn arg_flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn arg_has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_messenger_stdout(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("nucleus-messenger: stdout write failed")
+    }
+}
+
+priv fn run_messenger_mcp_stdio(home_dir: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let session = match try new_messenger_mcp_session() {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("nucleus-messenger serve: ${nucleus_core.format_error(err)}")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let next_ev = runner.next(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("nucleus-messenger serve: ${e.message}")
+                return 1u8
+            }
+        }
+        let .Some(ev) = move next_ev else {
+            break
+        }
+        match move ev {
+            .CallTool { call } => {
+                let cid = call.id
+                let res = dispatch_messenger_mcp_tool(call, home_dir)
+                let _ = session.reply_tool(cid, move res)
+            }
+            _ => ()
+        }
+    }
+    if (try runner.flush(mut session)) is .Err(e) {
+        std.sys.Stdio.eprintln("nucleus-messenger flush: ${e.message}")
+        return 1u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        let args = std.os.args()
+        if args.is_empty() || args[0u64] == "--help" || args[0u64] == "-h" || args[0u64] == "help" {
+            let help = """
+NUCLEUS MESSENGER v0.3.0 — Isolated Room-2 Blind-Password Online Helper (NO .Process)
+  Starts OFF by default. Sends HTTPS calls ONLY to websites approved in Nucleus.app Tab 4.
+
+COMMANDS:
+  nucleus-messenger serve [--demo] [--db PATH]
+  nucleus-messenger dispatch <action_id> [--demo] [--db PATH]
+"""
+            write_messenger_stdout(help)
+            return 0u8
+        }
+
+        let verb = args[0u64].clone()
+        let is_demo = arg_has_flag(args, "--demo")
+        let custom_db = arg_flag_value(args, "--db")
+        let db_path = resolve_messenger_db(is_demo, custom_db)
+        let home_dir = std.sys.Env.var("HOME") ?? ""
+
+        let rc: Option<u8> = try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions { busy_ms: 5_000u64 }) } {
+                nucleus_core.init_schema()?
+                if verb == "serve" {
+                    run_messenger_mcp_stdio(home_dir)
+                } else if verb == "dispatch" {
+                    if args.len() < 2u64 {
+                        std.sys.Stdio.eprintln("usage: nucleus-messenger dispatch <action_id> [--demo]")
+                        return 2u8
+                    }
+                    let parsed_id: Option<i64> = try std.num.parse_i64(args[1u64])
+                    let .Some(aid) = parsed_id else {
+                        std.sys.Stdio.eprintln("nucleus-messenger: action_id must be an integer")
+                        return 2u8
+                    }
+                    match dispatch_approved_action(aid, home_dir) {
+                        .Ok(reply) => {
+                            let msg = "DISPATCHED #${reply.action_id} (HTTP ${reply.status}):\n${reply.body}\n"
+                            write_messenger_stdout(msg)
+                            0u8
+                        }
+                        .Err(err_msg) => {
+                            std.sys.Stdio.eprintln("nucleus-messenger: ${err_msg}")
+                            3u8
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("nucleus-messenger: unknown command '${verb}'")
+                    2u8
+                }
+            }
+        }
+        rc ?? 1u8
+    }
+}

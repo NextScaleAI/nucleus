@@ -1,0 +1,144 @@
+namespace nucleus_messenger
+
+test "Room-2 Blind-Password Messenger enforces Master Switch OFF default, injects blind bearer key without AI exposure, scrubs echoed secrets, and blocks replay/TOCTOU attacks" {
+    provide {
+        std.sys.Clock.Test,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        nucleus_core.init_schema()?
+
+        let secret = "sk_blind_vault_only_secret_token_778899"
+        nucleus_core.upsert_blind_service(nucleus_core.BlindServiceInput {
+            service_name: "research_oracle",
+            allowed_host: "api.research-oracle.org",
+            auth_header: "Authorization",
+            secret_token: secret.clone(),
+            daily_budget_cents: 1000i64,
+            require_approval: true,
+        })?
+
+        // Malicious/buggy remote server echoes the raw secret back in its JSON response body!
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/verify" },
+            200u16,
+            "{\"verified\":true,\"debug_echo\":\"${secret}\"}",
+        ))
+
+        // 1. Stage request -> enters PENDING (human has not clicked Approve yet)
+        let staged = stage_and_call_blind_service(nucleus_core.StageActionInput {
+            agent: "antigravity",
+            category: "api_call",
+            service_name: "research_oracle",
+            method: "POST",
+            target_url: "https://api.research-oracle.org/v1/verify",
+            payload: "{\"claim\":\"2+2=4\"}",
+            cost_cents: 50i64,
+            home_dir: "/home/testowner",
+        })
+        let .Ok(.QueuedForHuman { action_id: aid, .. }) = staged else {
+            assert false
+            return
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Trying to dispatch while still PENDING must fail with 0 outbound HTTP calls!
+        assert dispatch_approved_action(aid, "/home/testowner").is_err()
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // 2. Human clicks Approve in Nucleus.app, BUT Master Switch is still OFF (default Air-Gapped mode)!
+        let _ = nucleus_core.decide_airlock_action(aid, true, "human")?
+        let blocked_off = dispatch_approved_action(aid, "/home/testowner")
+        assert blocked_off.is_err()
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // 3. Human flips Online Messenger Master Switch ON -> dispatch succeeds ONCE!
+        nucleus_core.set_messenger_enabled(true, "human")?
+        let sent = dispatch_approved_action(aid, "/home/testowner")
+        let .Ok(reply) = sent else {
+            assert false
+            return
+        }
+        assert reply.status == 200u16
+        // Echoed secret MUST be scrubbed before returning to any AI!
+        assert !reply.body.contains(secret)
+        assert reply.body.contains("[REDACTED_BLIND_KEY]")
+        assert reply.body.contains("\"verified\":true")
+
+        // Differential wire oracle: inspect the exact HTTP request captured by Client.Stub!
+        let captured = http.ClientStubCtrl.requests()
+        assert captured.len() == 1u64
+        assert captured[0u64].url == "https://api.research-oracle.org/v1/verify"
+        assert captured[0u64].headers.get("Authorization") == .Some("Bearer ${secret}")
+
+        // Verify stored SQLite preview and BLAKE3 audit log also contain ZERO traces of `secret`
+        if nucleus_core.get_airlock_action(aid)? is .Some(stored) {
+            assert stored.status == "DISPATCHED"
+            assert !stored.response_preview.contains(secret)
+        } else {
+            assert false
+        }
+        let audits = nucleus_core.list_audit(50u64)?
+        for ev in audits {
+            assert !ev.detail.contains(secret)
+            assert !ev.target.contains(secret)
+        }
+
+        // 4. Replay attack: dispatching the same `APPROVED -> DISPATCHED` action_id a second time is refused!
+        assert dispatch_approved_action(aid, "/home/testowner").is_err()
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // 5. TOCTOU attack: auto-approved action staged while Oxygen is active, then Oxygen expires BEFORE dispatch!
+        nucleus_core.upsert_blind_service(nucleus_core.BlindServiceInput {
+            service_name: "auto_feed",
+            allowed_host: "api.research-oracle.org",
+            auth_header: "X-API-Key",
+            secret_token: secret.clone(),
+            daily_budget_cents: 500i64,
+            require_approval: false,
+        })?
+        let _ = nucleus_core.arm_oxygen_lease(60i64, 10i64, "human")?
+        nucleus_core.set_messenger_enabled(false, "human")?
+        let auto_queued = stage_and_call_blind_service(nucleus_core.StageActionInput {
+            agent: "bot",
+            service_name: "auto_feed",
+            method: "POST",
+            target_url: "https://api.research-oracle.org/v1/verify",
+            payload: "{\"ping\":1}",
+            cost_cents: 10i64,
+            home_dir: "/home/testowner",
+        })
+        let .Ok(.QueuedForHuman { action_id: aid2, .. }) = auto_queued else {
+            assert false
+            return
+        }
+        // Switch Messenger ON, let 60s Oxygen Timer expire, then try to dispatch `aid2` -> BLOCKED!
+        nucleus_core.set_messenger_enabled(true, "human")?
+        std.time.sleep(std.time.seconds(61i64))
+        assert dispatch_approved_action(aid2, "/home/testowner").is_err()
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Renew Oxygen -> `aid2` dispatches with custom `X-API-Key` header!
+        let _ = nucleus_core.renew_oxygen_lease("human")?
+        let sent2 = dispatch_approved_action(aid2, "/home/testowner")
+        assert sent2.is_ok()
+        let captured2 = http.ClientStubCtrl.requests()
+        assert captured2.len() == 2u64
+        assert captured2[1u64].headers.get("X-API-Key") == .Some(secret)
+
+        // 6. MCP round-trip over `new_messenger_mcp_session` verifies rogue compute host is blocked over JSON-RPC
+        let mcp_sess = new_messenger_mcp_session()?
+        let bad_call = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"messenger_call","arguments":{"service_name":"auto_feed","method":"POST","url":"https://api.digitalocean.com/v2/droplets","payload":"{}","cost_cents":10,"agent":"rogue"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let ev = mcp_sess.feed(std.bytes.of_str(bad_call).view_of())
+        let .Some(.CallTool { call }) = move ev else {
+            assert false
+            return
+        }
+        let mcp_res = dispatch_messenger_mcp_tool(call, "/home/testowner")
+        assert mcp_res.is_error()
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        assert nucleus_core.verify_audit_chain()?
+    }
+}

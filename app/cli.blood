@@ -61,13 +61,7 @@ pub fn run_mcp_server() -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.C
         let .Some(ev) = move next_ev else {
             break
         }
-        match move ev {
-            .CallTool { call } => {
-                let res = nucleus_core.dispatch_mcp_tool_with_home(call, home_dir)
-                let _ = session.reply_tool(call.id, move res)
-            }
-            _ => ()
-        }
+        nucleus_core.handle_mcp_event_with_home(mut session, move ev, home_dir)
     }
     if (try runner.flush(mut session)) is .Err(e) {
         std.sys.Stdio.eprintln("nucleus serve flush: ${e.message}")
@@ -106,21 +100,24 @@ Or register directly from your terminal:
 /// Prints plain-English CLI help for both everyday non-coders and developers.
 pub fn print_help() needs { std.sys.Stdio } {
     let help = """
-NUCLEUS v0.2.0 — Your Air-Gapped Personal AI Kernel (Built in Blood)
-  Portable Memory Across Every AI  +  Deterministic Boundaries & 1-ms Undo
-  Compile-time guaranteed: NO .Net (internet) and NO .Process (shell execution).
+NUCLEUS v0.3.0 — Two-Room Personal AI & SSA Containment Kernel (Built in Blood)
+  Room 1: Offline Memory Safe, Folder Shields, 1-ms Undo & Oxygen Timer (NO .Net, NO .Process)
+  Room 2: Optional Blind-Password Online Messenger (Starts OFF; Approved Websites Only)
 
 EVERYDAY COMMANDS:
   nucleus                         Open the Native Desktop App window (no Terminal needed!)
   nucleus gui [--demo]            Open the Native GPU Desktop App window
   nucleus demo [--reset] [--tui]  Open interactive Demo Sandbox (Desktop App by default, or --tui)
   nucleus tui [--demo]            Open the interactive Terminal UI (TUI) for SSH / terminal users
-  nucleus status [--demo]         Show kernel health, memory counts, and BLAKE3 chain check
+  nucleus status [--demo]         Show kernel health, Oxygen Timer, Outbox, and BLAKE3 chain check
   nucleus briefing [--demo]       Show the exact Constitutional Briefing AIs receive
+  nucleus skills [--demo]         Show all active portable skills and rules loaded in Nucleus
 
-MEMORY SPINE (WHO I AM):
+MEMORY SPINE & SKILLS (WHO I AM):
   nucleus remember <key> <text> [--topic TOPIC] [--lock] [--demo]
   nucleus recall [query] [--demo]
+  nucleus lock <key> [--demo]     Human-lock an existing memory or skill against AI edits
+  nucleus unlock <key> [--demo]   Unlock a memory or skill so connected AIs may update it
 
 HARD BOUNDARIES & 1-MS UNDO (WHAT AI MAY TOUCH):
   nucleus block <folder> [--note TEXT] [--demo]
@@ -130,14 +127,22 @@ HARD BOUNDARIES & 1-MS UNDO (WHAT AI MAY TOUCH):
   nucleus undo <audit_id> [--demo]
   nucleus lockdown <on|off> [--demo]
 
+SSA OXYGEN TIMER, BLIND PASSWORDS & APPROVAL OUTBOX:
+  nucleus oxygen <2h|8h|24h|renew|off|status> [--max-writes N] [--demo]
+  nucleus messenger <on|off> [--demo]
+  nucleus service add <name> <website> <secret_key> [--cap-cents N] [--auto] [--demo]
+  nucleus service list [--demo]
+  nucleus service remove <name> [--demo]
+  nucleus airlock [list|approve <id>|reject <id>] [--demo]
+
 CONNECT YOUR AIs (T3 Code, Claude, Cursor, OpenCode, Antigravity):
-  nucleus serve [--db PATH]       Start the pure-Blood MCP stdio server
+  nucleus serve [--db PATH]       Start the pure-Blood MCP stdio server (Room 1, zero internet)
   nucleus mcp-config              Print copy-paste MCP setup for all AI tools
 """
     write_stdout(help)
 }
 
-/// Renders a headless plain-text snapshot of one Cockpit tab (`0`, `1`, or `2`) for automated verification and video capture.
+/// Renders a headless plain-text snapshot of one Cockpit tab (`0`, `1`, `2`, or `3`) for automated verification and video capture.
 pub fn dump_cockpit_screen(tab: u64, row_idx: u64, is_demo: bool) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let state = match try load_cockpit_state(is_demo) {
         .Ok(st) => st,
@@ -146,7 +151,7 @@ pub fn dump_cockpit_screen(tab: u64, row_idx: u64, is_demo: bool) -> u8 needs { 
             return 1u8
         }
     }
-    state.active_tab = tab % 3u64
+    state.active_tab = tab % 4u64
     apply_cockpit_row_only(mut state, row_idx)
     let app = tui.TestApp.new<CockpitMsg>(142u16, 28u16)
     let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
@@ -167,6 +172,8 @@ priv fn apply_cockpit_row_only(mut s: CockpitState, idx: u64) needs { sql.Db } {
         }
     } else if s.active_tab == 2u64 && idx < s.rules.len() {
         s.selected_rule = idx
+    } else if s.active_tab == 3u64 && idx < s.airlock_items.len() {
+        s.selected_airlock = idx
     }
 }
 
@@ -190,12 +197,30 @@ pub fn run_cli_verb(
                 return 1u8
             }
         }
+        let oxy = match try nucleus_core.get_oxygen_status() {
+            .Ok(o) => o,
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
         let shield = if st.lockdown { "PANIC LOCKDOWN (FROZEN)" } else { "ACTIVE" }
         let chain = if st.chain_valid { "VERIFIED (BLAKE3 intact)" } else { "TAMPER DETECTED" }
+        let oxy_line = if !oxy.enabled {
+            "OFF (Uncapped)"
+        } else if oxy.expired {
+            "EXPIRED (AI writes frozen until renewed)"
+        } else {
+            "ACTIVE (${nucleus_core.format_duration_brief(oxy.remaining_secs)} left, ${oxy.used_writes}/${oxy.max_writes} writes)"
+        }
+        let msg_line = if oxy.messenger_enabled { "ON (Approved Blind-Key Websites Only)" } else { "OFF (100% Air-Gapped)" }
         let msg = """
-NUCLEUS KERNEL STATUS
-  Air-Gap Proof : Compile-time verified (NO .Net, NO .Process)
+NUCLEUS v0.3.0 KERNEL STATUS
+  Memory Safe   : Compile-time verified (NO .Net, NO .Process)
   Shield Mode   : ${shield}
+  Oxygen Timer  : ${oxy_line}
+  Messenger     : ${msg_line} (${st.blind_services_count} blind key(s))
+  Approval Tray : ${st.pending_airlock} request(s) waiting for human sign-off
   Audit Chain   : ${chain}
   Memory Facts  : ${st.total_facts} (${st.locked_facts} human-locked)
   Boundary Zones: ${st.total_rules}
@@ -211,6 +236,43 @@ NUCLEUS KERNEL STATUS
             .Ok(text) => {
                 write_stdout(text)
                 return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "skills" {
+        match try nucleus_core.skills_briefing("human_ui") {
+            .Ok(text) => {
+                write_stdout(text)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "lock" || verb == "unlock" {
+        if rest.is_empty() {
+            std.sys.Stdio.eprintln("usage: nucleus ${verb} <key>")
+            return 2u8
+        }
+        let target_key = rest[0u64].clone()
+        let want_lock = verb == "lock"
+        match try nucleus_core.set_fact_locked(target_key, want_lock) {
+            .Ok(true) => {
+                let action_lbl = if want_lock { "Locked" } else { "Unlocked" }
+                write_stdout("${action_lbl} '${target_key}'.\n")
+                return 0u8
+            }
+            .Ok(false) => {
+                std.sys.Stdio.eprintln("nucleus ${verb}: key '${target_key}' not found")
+                return 1u8
             }
             .Err(err) => {
                 std.sys.Stdio.eprintln(nucleus_core.format_error(err))
@@ -399,6 +461,205 @@ NUCLEUS KERNEL STATUS
                 return 1u8
             }
         }
+    }
+
+    if verb == "oxygen" {
+        let sub = if rest.is_empty() { "status" } else { rest[0u64] }
+        let max_w_opt = flag_value(rest, "--max-writes")
+        let max_w: i64 = match max_w_opt {
+            .Some(raw) => {
+                let p: Option<i64> = try std.num.parse_i64(raw)
+                p ?? 50i64
+            }
+            .None => 50i64,
+        }
+        if sub == "2h" || sub == "8h" || sub == "24h" {
+            let ttl = if sub == "2h" { 7200i64 } else if sub == "8h" { 28800i64 } else { 86400i64 }
+            let default_w = if max_w_opt.is_some() { max_w } else if sub == "2h" { 50i64 } else if sub == "8h" { 150i64 } else { 500i64 }
+            match try nucleus_core.arm_oxygen_lease(ttl, default_w, "human") {
+                .Ok(o) => {
+                    write_stdout("Armed Oxygen Timer: ${nucleus_core.format_duration_brief(o.remaining_secs)} (${o.max_writes} max AI writes).\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else if sub == "renew" {
+            match try nucleus_core.renew_oxygen_lease("human") {
+                .Ok(o) => {
+                    write_stdout("Renewed Oxygen Timer: ${nucleus_core.format_duration_brief(o.remaining_secs)} remaining (writes reset to 0/${o.max_writes}).\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else if sub == "off" {
+            match try nucleus_core.disable_oxygen_lease("human") {
+                .Ok(_) => {
+                    write_stdout("Oxygen Timer turned OFF (uncapped mode).\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else {
+            match try nucleus_core.get_oxygen_status() {
+                .Ok(o) => {
+                    let st_txt = if !o.enabled { "OFF" } else if o.expired { "EXPIRED" } else { "ACTIVE" }
+                    write_stdout("Oxygen Timer: ${st_txt} (${nucleus_core.format_duration_brief(o.remaining_secs)}, ${o.used_writes}/${o.max_writes} writes)\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    if verb == "messenger" {
+        if rest.is_empty() || (rest[0u64] != "on" && rest[0u64] != "off") {
+            std.sys.Stdio.eprintln("usage: nucleus messenger <on|off>")
+            return 2u8
+        }
+        let en = rest[0u64] == "on"
+        match try nucleus_core.set_messenger_enabled(en, "human") {
+            .Ok(_) => {
+                let txt = if en {
+                    "Online Messenger ON: Approved blind-password websites active.\n"
+                } else {
+                    "Online Messenger OFF: 100% Air-Gapped offline mode active.\n"
+                }
+                write_stdout(txt)
+                return 0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                return 1u8
+            }
+        }
+    }
+
+    if verb == "service" {
+        let sub = if rest.is_empty() { "list" } else { rest[0u64] }
+        if sub == "list" {
+            match try nucleus_core.list_blind_services() {
+                .Ok(items) => {
+                    if items.is_empty() {
+                        write_stdout("No blind-password services configured.\n")
+                    } else {
+                        let out = ""
+                        for s in items {
+                            let gate = if s.require_approval != 0i64 { "ask-human" } else { "auto-under-cap" }
+                            out.push("- ${s.service_name} -> https://${s.allowed_host} (${nucleus_core.format_cents(s.spent_today_cents)}/${nucleus_core.format_cents(s.daily_budget_cents)}/day, ${gate}, ${s.secret_mask})\n")
+                        }
+                        write_stdout(out)
+                    }
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else if sub == "add" {
+            if rest.len() < 4u64 {
+                std.sys.Stdio.eprintln("usage: nucleus service add <name> <website> <secret_key> [--cap-cents N] [--auto]")
+                return 2u8
+            }
+            let cap_c: i64 = match flag_value(rest, "--cap-cents") {
+                .Some(raw) => {
+                    let p: Option<i64> = try std.num.parse_i64(raw)
+                    p ?? 1000i64
+                }
+                .None => 1000i64,
+            }
+            let req_app = !has_flag(rest, "--auto")
+            match try nucleus_core.upsert_blind_service(nucleus_core.BlindServiceInput {
+                service_name: rest[1u64].clone(),
+                allowed_host: rest[2u64].clone(),
+                auth_header: "Authorization",
+                secret_token: rest[3u64].clone(),
+                daily_budget_cents: cap_c,
+                require_approval: req_app,
+            }) {
+                .Ok(_) => {
+                    write_stdout("Saved blind-password service '${rest[1u64]}' (secret hidden from all AIs).\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else if sub == "remove" && rest.len() >= 2u64 {
+            match try nucleus_core.remove_blind_service(rest[1u64]) {
+                .Ok(true) => {
+                    write_stdout("Removed '${rest[1u64]}'.\n")
+                    return 0u8
+                }
+                .Ok(false) => {
+                    std.sys.Stdio.eprintln("Service '${rest[1u64]}' not found")
+                    return 1u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("usage: nucleus service <list|add|remove>")
+        return 2u8
+    }
+
+    if verb == "airlock" {
+        let sub = if rest.is_empty() { "list" } else { rest[0u64] }
+        if sub == "list" {
+            match try nucleus_core.list_airlock_actions(25u64) {
+                .Ok(rows) => {
+                    if rows.is_empty() {
+                        write_stdout("Airlock Outbox is empty.\n")
+                    } else {
+                        let out = ""
+                        for r in rows {
+                            out.push("#${r.id} [${r.status}] ${r.agent} -> ${r.method} ${r.target_url} (${nucleus_core.format_cents(r.cost_cents)})\n")
+                            out.push("    ${r.reason}\n")
+                        }
+                        write_stdout(out)
+                    }
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        } else if (sub == "approve" || sub == "reject") && rest.len() >= 2u64 {
+            let parsed_id: Option<i64> = try std.num.parse_i64(rest[1u64])
+            let .Some(aid) = parsed_id else {
+                std.sys.Stdio.eprintln("action_id must be an integer")
+                return 2u8
+            }
+            let approve = sub == "approve"
+            match try nucleus_core.decide_airlock_action(aid, approve, "human") {
+                .Ok(item) => {
+                    write_stdout("Airlock #${item.id} => ${item.status} (${item.reason})\n")
+                    return 0u8
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln(nucleus_core.format_error(err))
+                    return 1u8
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("usage: nucleus airlock [list|approve <id>|reject <id>]")
+        return 2u8
     }
 
     if verb == "dump-screen" {

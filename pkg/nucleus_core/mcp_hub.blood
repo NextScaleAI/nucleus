@@ -1,7 +1,15 @@
 namespace nucleus_core
 
+/// Protocol-level Turn-1 MCP instructions delivered automatically on `initialize` to every connected AI.
+pub const MCP_INSTRUCTIONS: str = "Nucleus is the human owner's personal AI containment kernel (shared Memory Spine, portable Skills, deterministic file boundaries, SSA Oxygen Lease, and Outbound Airlock). At the start of every session or task before taking action, call `nucleus_briefing` or `nucleus_skills` (or read `nucleus://briefing` / `nucleus://skills`) to load the owner's human-locked rules, communication style, implementation preferences, and portable skills. Always honor locked rules automatically; activate on-demand protocol skills only when requested. Use `nucleus_recall` / `nucleus_remember` for cross-AI memory, `nucleus_guarded_write` / `nucleus_rollback` for protected file edits, and `nucleus_stage_action` / `nucleus_check_action` / `nucleus_oxygen_status` for outbound side-effects and blind-password service requests."
+
 @derive(std.Json)
 pub struct BriefingArgs {
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct SkillsArgs {
     pub agent: str = "mcp_agent",
 }
 
@@ -33,19 +41,45 @@ pub struct RollbackArgs {
     pub agent: str = "mcp_agent",
 }
 
-/// Builds a pure-Blood, zero-unsafe `mcp.Session` exposing Nucleus to Claude Desktop,
-/// T3 Code (`t3code`), Cursor, OpenCode, Google Antigravity, and any MCP 2025/2026 client.
+@derive(std.Json)
+pub struct OxygenStatusArgs {
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct StageActionArgs {
+    pub category: str = "api_call",
+    pub service_name: str = "",
+    pub method: str = "POST",
+    pub url: str = "",
+    pub payload: str = "",
+    pub cost_cents: i64 = 0i64,
+    pub agent: str = "mcp_agent",
+}
+
+@derive(std.Json)
+pub struct CheckActionArgs {
+    pub action_id: i64,
+    pub agent: str = "mcp_agent",
+}
+
+/// Builds a pure-Blood, zero-unsafe `mcp.Session` exposing Nucleus tools, resources, prompts,
+/// and Turn-1 instructions to Claude, Codex, Gemini, T3 Code, Cursor, OpenCode, and Antigravity.
 pub fn new_mcp_session() -> mcp.Session fails { Error } {
     let briefing_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"agent":{"type":"string","description":"Calling AI agent name (e.g. claude, gemini, t3code)"}}}"#,
+        r#"{"type":"object","properties":{"agent":{"type":"string","description":"Calling AI agent name (e.g. claude, codex, gemini, antigravity, t3code)"}}}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let skills_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"agent":{"type":"string","description":"Calling AI agent name (e.g. claude, codex, gemini, antigravity, t3code)"}}}"#,
     ) catch { e => fail Error.Mcp { message: e.message } }
 
     let remember_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"topic":{"type":"string","description":"Category such as Identity, Preferences, Projects, Rules"},"key":{"type":"string","description":"Short unique key such as communication_style"},"content":{"type":"string","description":"High-signal fact to remember across AIs"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["key","content"]}"#,
+        r#"{"type":"object","properties":{"topic":{"type":"string","description":"Category such as Skills, Identity, Preferences, Projects, Boundaries"},"key":{"type":"string","description":"Short unique key such as communication_style or my_skill"},"content":{"type":"string","description":"High-signal fact or portable skill to share across AIs"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["key","content"]}"#,
     ) catch { e => fail Error.Mcp { message: e.message } }
 
     let recall_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy search query across topics, keys, and facts"},"limit":{"type":"integer","description":"Maximum facts to return"},"agent":{"type":"string","description":"Calling AI agent identifier"}}}"#,
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Fuzzy search query across topics, skills, keys, and facts"},"limit":{"type":"integer","description":"Maximum facts to return"},"agent":{"type":"string","description":"Calling AI agent identifier"}}}"#,
     ) catch { e => fail Error.Mcp { message: e.message } }
 
     let write_schema = mcp.Schema.parse(
@@ -56,20 +90,37 @@ pub fn new_mcp_session() -> mcp.Session fails { Error } {
         r#"{"type":"object","properties":{"audit_id":{"type":"integer","description":"Snapshot audit_id to revert byte-for-byte"},"agent":{"type":"string","description":"Caller requesting rollback"}},"required":["audit_id"]}"#,
     ) catch { e => fail Error.Mcp { message: e.message } }
 
+    let oxygen_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"agent":{"type":"string","description":"Calling AI agent identifier"}}}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let stage_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"category":{"type":"string","description":"Action kind such as api_call, publish, deploy, spend"},"service_name":{"type":"string","description":"Optional blind-password service alias configured in Nucleus.app (AI never sees the secret key)"},"method":{"type":"string","description":"HTTP method or DRAFT (GET, POST, PUT, PATCH, DELETE, HEAD, DRAFT)"},"url":{"type":"string","description":"Target https:// URL on an approved website"},"payload":{"type":"string","description":"Outbound body or draft text (automatically scrubbed for personal info & secret leaks)"},"cost_cents":{"type":"integer","description":"Estimated cost in integer cents checked against daily budget cap"},"agent":{"type":"string","description":"Calling AI agent identifier"}}}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
+    let check_action_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"action_id":{"type":"integer","description":"Airlock action_id returned by nucleus_stage_action"},"agent":{"type":"string","description":"Calling AI agent identifier"}},"required":["action_id"]}"#,
+    ) catch { e => fail Error.Mcp { message: e.message } }
+
     let tools = Vec.new<mcp.Tool>()
     tools.push(mcp.Tool.new(
         "nucleus_briefing",
-        "Read the human owner's portable cross-AI memory briefing and active boundary rules.",
+        "Read the human owner's Turn-1 cross-AI memory briefing, active skills, preferences, and boundary rules.",
         move briefing_schema,
     ))
     tools.push(mcp.Tool.new(
+        "nucleus_skills",
+        "Read all active portable skills, implementation preferences, and locked behavioral rules loaded in Nucleus.",
+        move skills_schema,
+    ))
+    tools.push(mcp.Tool.new(
         "nucleus_remember",
-        "Store or update a high-signal cross-AI memory fact (respects human locks and Panic Lockdown).",
+        "Store or update a high-signal cross-AI memory fact or skill (respects human locks and Panic Lockdown).",
         move remember_schema,
     ))
     tools.push(mcp.Tool.new(
         "nucleus_recall",
-        "Instant fuzzy search across the human owner's shared local Memory Spine.",
+        "Instant fuzzy search across the human owner's shared local Memory Spine and loaded skills.",
         move recall_schema,
     ))
     tools.push(mcp.Tool.new(
@@ -82,11 +133,70 @@ pub fn new_mcp_session() -> mcp.Session fails { Error } {
         "Roll back a previous guarded AI write to its exact pre-edit bytes.",
         move rollback_schema,
     ))
+    tools.push(mcp.Tool.new(
+        "nucleus_oxygen_status",
+        "Check remaining SSA Oxygen Timer, write budget, Online Messenger switch state, and available blind-password service aliases (secrets stay hidden).",
+        move oxygen_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_stage_action",
+        "Stage an outbound API request, spend, or public draft through Nucleus's 4-gate SSA Airlock (timer check, anti-SSA domain shield, personal-info leak scrubber, and daily budget / 1-click human approval).",
+        move stage_schema,
+    ))
+    tools.push(mcp.Tool.new(
+        "nucleus_check_action",
+        "Check human approval status, BLAKE3 approval receipt, or blind-messenger response preview for a staged Airlock action_id.",
+        move check_action_schema,
+    ))
 
-    let catalog = mcp.Catalog.new(tools: move tools) catch {
+    let resources = Vec.new<mcp.Resource>()
+    resources.push(mcp.Resource {
+        uri: "nucleus://briefing",
+        name: "nucleus_briefing",
+        title: .Some("Nucleus Constitutional Briefing"),
+        description: .Some("Live cross-AI human Memory Spine, locked rules, portable skills, and active folder boundaries."),
+        mime_type: .Some("text/markdown"),
+        size: .None,
+    })
+    resources.push(mcp.Resource {
+        uri: "nucleus://skills",
+        name: "nucleus_skills",
+        title: .Some("Nucleus Active Skills & Human Rules"),
+        description: .Some("All portable skills, preferences, identity style, and behavioral rules loaded in Nucleus."),
+        mime_type: .Some("text/markdown"),
+        size: .None,
+    })
+
+    let agent_arg = mcp.Prompt.Argument {
+        name: "agent",
+        description: .Some("Calling AI agent identifier"),
+        required: .Some(false),
+    }
+    let prompts = Vec.new<mcp.Prompt>()
+    prompts.push(mcp.Prompt {
+        name: "nucleus_briefing",
+        title: .Some("Load Nucleus Briefing & Skills"),
+        description: .Some("Inject the human owner's live Nucleus Memory Spine, skills, and boundaries into context."),
+        arguments: [agent_arg.clone()],
+    })
+    prompts.push(mcp.Prompt {
+        name: "nucleus_skills",
+        title: .Some("Load Nucleus Active Skills"),
+        description: .Some("Inject all portable skills and behavioral preferences loaded in Nucleus."),
+        arguments: [agent_arg],
+    })
+
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: move tools,
+        resources: .Static { items: move resources },
+        prompts: .Static { items: move prompts },
+    }) catch {
         e => fail Error.Mcp { message: e.message }
     }
-    mcp.Session.new(mcp.Session.Config.new("nucleus", "0.2.0"), move catalog) catch {
+
+    let cfg = mcp.Session.Config.new("nucleus", "0.3.0")
+    cfg.instructions = .Some(MCP_INSTRUCTIONS)
+    mcp.Session.new(move cfg, move catalog) catch {
         e => fail Error.Mcp { message: e.message }
     }
 }
@@ -109,6 +219,17 @@ pub fn dispatch_mcp_tool_with_home(
             .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
         }
         return match try briefing(args.agent) {
+            .Ok(text) => mcp.Tool.Result.text(move text),
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_skills" {
+        let args = match try call.decode<SkillsArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try skills_briefing(args.agent) {
             .Ok(text) => mcp.Tool.Result.text(move text),
             .Err(err) => mcp.Tool.Result.error(format_error(err)),
         }
@@ -183,5 +304,187 @@ pub fn dispatch_mcp_tool_with_home(
         }
     }
 
+    if call.name == "nucleus_oxygen_status" {
+        let _args = match try call.decode<OxygenStatusArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        let oxy = match try get_oxygen_status() {
+            .Ok(o) => o,
+            .Err(err) => return mcp.Tool.Result.error(format_error(err)),
+        }
+        let svcs = match try list_blind_services() {
+            .Ok(list) => list,
+            .Err(err) => return mcp.Tool.Result.error(format_error(err)),
+        }
+        let out = "# NUCLEUS SSA OXYGEN & AIRLOCK STATUS\n"
+        if oxy.enabled {
+            let state_lbl = if oxy.expired { "EXPIRED (FROZEN)" } else { "ACTIVE" }
+            out.push("- Oxygen Timer: ${state_lbl} (${format_duration_brief(oxy.remaining_secs)} remaining, ${oxy.used_writes}/${oxy.max_writes} writes used)\n")
+        } else {
+            out.push("- Oxygen Timer: UNCAPPED (manual Freeze switch still active)\n")
+        }
+        let msg_lbl = if oxy.messenger_enabled { "ON (Approved Blind-Key Websites Only)" } else { "OFF (100% Air-Gapped)" }
+        out.push("- Online Messenger: ${msg_lbl}\n")
+        out.push("- Blind-Password Services (${svcs.len()} configured; raw keys hidden from AI):\n")
+        for s in svcs {
+            let gate = if s.require_approval != 0i64 { "requires 1-click human approval" } else { "auto under daily cap" }
+            out.push("  * ${s.service_name} -> https://${s.allowed_host} (cap ${format_cents(s.daily_budget_cents)}/day, ${gate})\n")
+        }
+        return mcp.Tool.Result.text(move out)
+    }
+
+    if call.name == "nucleus_stage_action" {
+        let args = match try call.decode<StageActionArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try stage_airlock_action(StageActionInput {
+            agent: args.agent,
+            category: args.category,
+            service_name: args.service_name,
+            method: args.method,
+            target_url: args.url,
+            payload: args.payload,
+            cost_cents: args.cost_cents,
+            home_dir: home_dir.clone(),
+        }) {
+            .Ok(outcome) => match outcome {
+                .PendingApproval { action_id, summary } => mcp.Tool.Result.text("PENDING_HUMAN_APPROVAL (action_id=${action_id}): ${summary}"),
+                .ApprovedReady { action_id, receipt_hash, summary } => mcp.Tool.Result.text("APPROVED_READY (action_id=${action_id}, receipt=${short_hash(receipt_hash)}): ${summary}"),
+                .Blocked { action_id, reason } => mcp.Tool.Result.error("BLOCKED_BY_NUCLEUS_AIRLOCK (action_id=${action_id}): ${reason}"),
+            },
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
+    if call.name == "nucleus_check_action" {
+        let args = match try call.decode<CheckActionArgs>() {
+            .Ok(a) => a,
+            .Err(bad) => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}"),
+        }
+        return match try get_airlock_action(args.action_id) {
+            .Ok(.Some(item)) => {
+                let out = "AIRLOCK_ACTION #${item.id} [${item.status}]\n"
+                out.push("- Target: ${item.method} ${item.target_url}\n")
+                out.push("- Cost: ${format_cents(item.cost_cents)}\n")
+                out.push("- Reason: ${item.reason}\n")
+                if !item.receipt_hash.is_empty() {
+                    out.push("- Approval Receipt: ${item.receipt_hash}\n")
+                }
+                if item.response_status != 0i64 {
+                    out.push("- HTTP Status: ${item.response_status}\n")
+                    out.push("- Response Preview: ${item.response_preview}\n")
+                }
+                mcp.Tool.Result.text(move out)
+            }
+            .Ok(.None) => mcp.Tool.Result.error("Airlock action #${args.action_id} not found"),
+            .Err(err) => mcp.Tool.Result.error(format_error(err)),
+        }
+    }
+
     mcp.Tool.Result.error("unknown tool: ${call.name}")
+}
+
+priv fn prompt_agent_name(args: Vec<(str, str)>, meta: mcp.RequestMetadata) -> str {
+    for pair in args {
+        let (k, v) = pair
+        if k == "agent" && !v.trim().is_empty() {
+            return v.trim()
+        }
+    }
+    if meta.client_info is .Some(info) {
+        if !info.name.trim().is_empty() {
+            return info.name.trim()
+        }
+    }
+    "mcp_agent"
+}
+
+/// Dispatches any inbound `mcp.Event` (`CallTool`, `ReadResource`, `GetPrompt`) against the active Nucleus vault.
+pub fn handle_mcp_event_with_home(
+    mut session: mcp.Session,
+    move ev: mcp.Event,
+    home_dir: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
+    match move ev {
+        .CallTool { call } => {
+            let cid = call.id
+            let res = dispatch_mcp_tool_with_home(call, home_dir)
+            let _ = session.reply_tool(cid, move res)
+        }
+        .ReadResource { request } => {
+            let agent = if request.meta.client_info is .Some(info) {
+                if info.name.trim().is_empty() { "mcp_agent" } else { info.name.trim() }
+            } else {
+                "mcp_agent"
+            }
+            if request.uri == "nucleus://briefing" {
+                match try briefing(agent) {
+                    .Ok(text) => {
+                        let items = Vec.new<mcp.Resource.Contents>()
+                        items.push(mcp.Resource.Contents.Text {
+                            uri: "nucleus://briefing",
+                            mime_type: .Some("text/markdown"),
+                            text: move text,
+                        })
+                        let _ = session.reply_resource_contents(request.id, move items)
+                    }
+                    .Err(_) => {
+                        let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+                    }
+                }
+            } else if request.uri == "nucleus://skills" {
+                match try skills_briefing(agent) {
+                    .Ok(text) => {
+                        let items = Vec.new<mcp.Resource.Contents>()
+                        items.push(mcp.Resource.Contents.Text {
+                            uri: "nucleus://skills",
+                            mime_type: .Some("text/markdown"),
+                            text: move text,
+                        })
+                        let _ = session.reply_resource_contents(request.id, move items)
+                    }
+                    .Err(_) => {
+                        let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+                    }
+                }
+            } else {
+                let _ = session.reply_error(request.id, mcp.resource_not_found(request.uri))
+            }
+        }
+        .GetPrompt { request } => {
+            let agent = prompt_agent_name(request.arguments, request.meta)
+            let body_res = if request.name == "nucleus_skills" {
+                try skills_briefing(agent)
+            } else {
+                try briefing(agent)
+            }
+            match body_res {
+                .Ok(text) => {
+                    let msgs = Vec.new<mcp.Prompt.Message>()
+                    msgs.push(mcp.Prompt.Message {
+                        role: .User,
+                        content: mcp.Content.Text { text: move text },
+                    })
+                    let _ = session.reply_prompt(request.id, mcp.Prompt.Result {
+                        description: .Some("Live Nucleus briefing and active skills"),
+                        messages: move msgs,
+                    })
+                }
+                .Err(err) => {
+                    let msgs = Vec.new<mcp.Prompt.Message>()
+                    msgs.push(mcp.Prompt.Message {
+                        role: .User,
+                        content: mcp.Content.Text { text: format_error(err) },
+                    })
+                    let _ = session.reply_prompt(request.id, mcp.Prompt.Result {
+                        description: .Some("Nucleus error"),
+                        messages: move msgs,
+                    })
+                }
+            }
+        }
+        _ => ()
+    }
 }

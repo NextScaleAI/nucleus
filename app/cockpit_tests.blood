@@ -9,7 +9,7 @@ test "headless cockpit renders all 3 tabs, locks memory, rolls back AI edit, and
 
         // 1. Tab 1 renders Memory Spine with cross-AI facts
         let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
-        assert app.contains("NUCLEUS v0.2.0")
+        assert app.contains("NUCLEUS v0.3.0")
         assert app.contains("Portable Memory Spine")
         assert app.contains("communication_style")
 
@@ -55,6 +55,25 @@ test "headless cockpit renders all 3 tabs, locks memory, rolls back AI edit, and
         assert state.stats.lockdown
         let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
         assert app.contains("PANIC LOCKDOWN ON")
+
+        // 4. Lift lockdown ('x' = 120), switch to Tab 4 ('4' = 52), and approve the PENDING Outbox request ('a' = 97)
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 120u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 52u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert state.active_tab == 3u64
+        let _ = app.draw { mut v => draw_cockpit(mut state, mut v) }
+        assert app.contains("Oxygen Timer & Blind-Password Messenger")
+        assert app.contains("PENDING")
+        let _ = handle_cockpit_key(
+            mut state,
+            terminal.Event.Key { code: 97u32, mods: 0u8, kind: terminal.KEY_PRESS },
+        )
+        assert state.stats.pending_airlock == 0i64
         assert nucleus_core.verify_audit_chain()?
     }
 }

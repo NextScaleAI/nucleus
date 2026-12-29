@@ -23,7 +23,7 @@ pub fn main() -> u8 {
         }
 
         if !args.is_empty() && (args[0u64] == "--version" || args[0u64] == "-V" || args[0u64] == "version") {
-            write_stdout("nucleus 0.2.0 (Blood 0.0.23, compile-time air-gapped: no .Net, no .Process)\n")
+            write_stdout("nucleus 0.3.0 (Blood 0.0.23, Two-Room SSA Containment Kernel; core NO .Net, NO .Process)\n")
             return 0u8
         }
 

@@ -1,0 +1,18 @@
+/// Room-2 Isolated Blind-Password Online Messenger (`namespace nucleus_messenger`).
+/// Physically separated from `nucleus` (`app/`) and `nucleus_core` so Room 1 retains `NO .Net, NO .Process`,
+/// while Room 2 handles optional Master-Switch-gated HTTPS calls to human-approved domains only.
+Package {
+    name: "nucleus_messenger"
+    version: "0.3.0"
+    entry: "nucleus_messenger.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "nucleus_core", source: .Path { path: "../nucleus_core" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -8,6 +8,10 @@ pub enum CockpitMsg {
     ToggleLock
     ToggleHide
     RollbackSelected
+    RenewOxygen
+    ToggleMessenger
+    ApproveAirlock
+    RejectAirlock
     ToggleLockdown
     Refresh
 }
@@ -18,12 +22,16 @@ pub struct CockpitState {
     pub selected_fact: u64,
     pub selected_audit: u64,
     pub selected_rule: u64,
+    pub selected_airlock: u64,
     pub searching: bool,
     pub search_input: tui.TextInputState,
     pub stats: nucleus_core.Stats,
+    pub oxygen: nucleus_core.OxygenStatus,
     pub facts: Vec<nucleus_core.Fact>,
     pub audits: Vec<nucleus_core.AuditEntry>,
     pub rules: Vec<nucleus_core.Rule>,
+    pub services: Vec<nucleus_core.BlindServiceView>,
+    pub airlock_items: Vec<nucleus_core.AirlockAction>,
     pub active_snapshot: Option<nucleus_core.Snapshot>,
     pub toast_text: str,
     pub toast_kind: tui.kit.ToastKind,
@@ -37,6 +45,7 @@ pub fn load_cockpit_state(is_demo: bool) -> CockpitState needs { sql.Db, std.sys
         selected_fact: 0u64,
         selected_audit: 0u64,
         selected_rule: 0u64,
+        selected_airlock: 0u64,
         searching: false,
         search_input: tui.TextInputState.single_line(),
         stats: nucleus_core.Stats {
@@ -45,12 +54,27 @@ pub fn load_cockpit_state(is_demo: bool) -> CockpitState needs { sql.Db, std.sys
             total_rules: 0i64,
             snapshots_count: 0i64,
             blocked_count: 0i64,
+            pending_airlock: 0i64,
+            blind_services_count: 0i64,
             lockdown: false,
             chain_valid: true,
+        },
+        oxygen: nucleus_core.OxygenStatus {
+            enabled: false,
+            has_deadline: false,
+            expired: false,
+            expires_unix: 0i64,
+            remaining_secs: 7200i64,
+            ttl_secs: 7200i64,
+            used_writes: 0i64,
+            max_writes: 50i64,
+            messenger_enabled: false,
         },
         facts: [],
         audits: [],
         rules: [],
+        services: [],
+        airlock_items: [],
         active_snapshot: .None,
         toast_text: if is_demo {
             "Demo Ready: Use Up/Down to inspect, 'l' to Lock a memory, '2' + 'u' to Undo AI edit, 'x' for Panic Lockdown"
@@ -89,6 +113,15 @@ pub fn reload_cockpit_data(mut s: CockpitState) needs { sql.Db, std.sys.Clock } 
         s.selected_rule = 0u64
     }
 
+    s.oxygen = nucleus_core.get_oxygen_status()?
+    s.services = nucleus_core.list_blind_services()?
+    s.airlock_items = nucleus_core.list_airlock_actions(30u64)?
+    if !s.airlock_items.is_empty() && s.selected_airlock >= s.airlock_items.len() {
+        s.selected_airlock = s.airlock_items.len() - 1u64
+    } else if s.airlock_items.is_empty() {
+        s.selected_airlock = 0u64
+    }
+
     sync_selected_snapshot(mut s)?
 }
 
@@ -122,7 +155,7 @@ pub fn apply_cockpit_msg(
 ) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     match msg {
         .SetTab { tab } => {
-            s.active_tab = tab % 3u64
+            s.active_tab = tab % 4u64
             s.searching = false
         }
         .SelectRow { idx } => {
@@ -133,6 +166,8 @@ pub fn apply_cockpit_msg(
                 sync_or_toast(mut s)
             } else if s.active_tab == 2u64 && idx < s.rules.len() {
                 s.selected_rule = idx
+            } else if s.active_tab == 3u64 && idx < s.airlock_items.len() {
+                s.selected_airlock = idx
             }
         }
         .ToggleLock => {
@@ -202,6 +237,57 @@ pub fn apply_cockpit_msg(
                 }
             }
         }
+        .RenewOxygen => {
+            if (try nucleus_core.renew_oxygen_lease("human")) is .Ok(oxy) {
+                refresh_or_toast(mut s)
+                s.toast_kind = .Ok
+                s.toast_text = "OXYGEN RENEWED: +${nucleus_core.format_duration_brief(oxy.remaining_secs)} (AI write counter reset to 0)."
+            }
+        }
+        .ToggleMessenger => {
+            let next = !s.oxygen.messenger_enabled
+            if (try nucleus_core.set_messenger_enabled(next, "human")) is .Ok(_) {
+                refresh_or_toast(mut s)
+                s.toast_kind = if next { .Warn } else { .Ok }
+                s.toast_text = if next {
+                    "ONLINE MESSENGER ON: Approved blind-password websites active."
+                } else {
+                    "ONLINE MESSENGER OFF: 100% air-gapped offline mode active."
+                }
+            }
+        }
+        .ApproveAirlock => {
+            if s.active_tab == 3u64 && s.selected_airlock < s.airlock_items.len() {
+                let aid = s.airlock_items[s.selected_airlock].id
+                match try nucleus_core.decide_airlock_action(aid, true, "human") {
+                    .Ok(item) => {
+                        refresh_or_toast(mut s)
+                        s.toast_kind = .Ok
+                        s.toast_text = "APPROVED #${aid}: receipt ${nucleus_core.short_hash(item.receipt_hash)}"
+                    }
+                    .Err(err) => {
+                        s.toast_kind = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
+        .RejectAirlock => {
+            if s.active_tab == 3u64 && s.selected_airlock < s.airlock_items.len() {
+                let aid = s.airlock_items[s.selected_airlock].id
+                match try nucleus_core.decide_airlock_action(aid, false, "human") {
+                    .Ok(_) => {
+                        refresh_or_toast(mut s)
+                        s.toast_kind = .Info
+                        s.toast_text = "REJECTED Airlock request #${aid}."
+                    }
+                    .Err(err) => {
+                        s.toast_kind = .Warn
+                        s.toast_text = nucleus_core.format_error(err)
+                    }
+                }
+            }
+        }
         .Refresh => {
             refresh_or_toast(mut s)
             s.toast_kind = .Info
@@ -248,8 +334,12 @@ pub fn handle_cockpit_key(
         apply_cockpit_msg(mut s, .SetTab { tab: 2u64 })
         return false
     }
+    if tui.matches_chord(tui.chord('4', 0u8), ev) {
+        apply_cockpit_msg(mut s, .SetTab { tab: 3u64 })
+        return false
+    }
     if code == terminal.KEY_TAB {
-        apply_cockpit_msg(mut s, .SetTab { tab: (s.active_tab + 1u64) % 3u64 })
+        apply_cockpit_msg(mut s, .SetTab { tab: (s.active_tab + 1u64) % 4u64 })
         return false
     }
     if tui.matches_chord(tui.chord('/', 0u8), ev) {
@@ -294,6 +384,22 @@ pub fn handle_cockpit_key(
         apply_cockpit_msg(mut s, .Refresh)
         return false
     }
+    if tui.matches_chord(tui.chord('o', 0u8), ev) {
+        apply_cockpit_msg(mut s, .RenewOxygen)
+        return false
+    }
+    if tui.matches_chord(tui.chord('m', 0u8), ev) {
+        apply_cockpit_msg(mut s, .ToggleMessenger)
+        return false
+    }
+    if tui.matches_chord(tui.chord('a', 0u8), ev) {
+        apply_cockpit_msg(mut s, .ApproveAirlock)
+        return false
+    }
+    if tui.matches_chord(tui.chord('d', 0u8), ev) {
+        apply_cockpit_msg(mut s, .RejectAirlock)
+        return false
+    }
     false
 }
 
@@ -311,6 +417,10 @@ priv fn move_selection(mut s: CockpitState, delta: i64) needs { sql.Db } {
         let cur = s.selected_rule.to_i64()
         let next = std.num.clamp(cur + delta, 0i64, (s.rules.len() - 1u64).to_i64())
         s.selected_rule = next.to_u64()
+    } else if s.active_tab == 3u64 && !s.airlock_items.is_empty() {
+        let cur = s.selected_airlock.to_i64()
+        let next = std.num.clamp(cur + delta, 0i64, (s.airlock_items.len() - 1u64).to_i64())
+        s.selected_airlock = next.to_u64()
     }
 }
 
@@ -324,12 +434,12 @@ pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
     let row_sel_bg = tui.Color.rgb(34u8, 52u8, 78u8)
 
     let mode_tag = if s.is_demo { "DEMO SANDBOX" } else { "LIVE VAULT" }
-    let left_header = "NUCLEUS v0.2.0 [${mode_tag}]  |  AIR-GAPPED BLOOD KERNEL (NO .NET / NO .PROCESS)"
+    let left_header = "NUCLEUS v0.3.0 [${mode_tag}]  |  AIR-GAPPED BLOOD KERNEL (NO .NET / NO .PROCESS)"
     let chain_badge = if s.stats.chain_valid { "BLAKE3 CHAIN OK" } else { "CHAIN TAMPERED!" }
     let right_header = if s.stats.lockdown {
         "PANIC LOCKDOWN ON  |  ${chain_badge}"
     } else {
-        "Facts:${s.stats.total_facts} (${s.stats.locked_facts} Locked)  Snaps:${s.stats.snapshots_count}  Blocked:${s.stats.blocked_count}  |  ${chain_badge}"
+        "Facts:${s.stats.total_facts} (${s.stats.locked_facts} Locked)  Snaps:${s.stats.snapshots_count}  Pending:${s.stats.pending_airlock}  Blocked:${s.stats.blocked_count}  |  ${chain_badge}"
     }
 
     v.col(tui.Box { width: .Fill, height: .Fill, gap: 0u8 }) { mut v =>
@@ -339,6 +449,7 @@ pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
         tab_items.push(tui.kit.TabItem { label: "1 Memory Spine (Who I Am)" })
         tab_items.push(tui.kit.TabItem { label: "2 AI Flight Log & 1-ms Undo" })
         tab_items.push(tui.kit.TabItem { label: "3 Hard Boundaries & Kill-Switch" })
+        tab_items.push(tui.kit.TabItem { label: "4 SSA Airlock & Oxygen" })
         tui.kit.tabs(mut v, "nav_tabs", tab_items, s.active_tab)
 
         if !s.toast_text.is_empty() {
@@ -349,8 +460,10 @@ pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
             draw_memory_tab(mut s, mut v, cyan, green, amber, muted, row_sel_bg)
         } else if s.active_tab == 1u64 {
             draw_audit_tab(s, mut v, cyan, green, amber, red, muted, row_sel_bg)
-        } else {
+        } else if s.active_tab == 2u64 {
             draw_boundary_tab(s, mut v, cyan, green, amber, red, muted, row_sel_bg)
+        } else {
+            draw_airlock_tui_tab(s, mut v, cyan, green, amber, red, muted, row_sel_bg)
         }
 
         let hints = Vec.new<tui.kit.KeyHint>()
@@ -359,21 +472,26 @@ pub fn draw_cockpit(mut s: CockpitState, mut v: tui.View<CockpitMsg>) {
             hints.push(tui.kit.KeyHint { key: "/", label: "Fuzzy Search" })
             hints.push(tui.kit.KeyHint { key: "l", label: "Lock/Unlock" })
             hints.push(tui.kit.KeyHint { key: "h", label: "Mute from AI" })
-            hints.push(tui.kit.KeyHint { key: "2", label: "Flight Log & Undo" })
+            hints.push(tui.kit.KeyHint { key: "4", label: "SSA Airlock" })
             hints.push(tui.kit.KeyHint { key: "x", label: "Panic Lockdown" })
             hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
         } else if s.active_tab == 1u64 {
             hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select Event" })
             hints.push(tui.kit.KeyHint { key: "u", label: "1-ms Undo AI Edit" })
-            hints.push(tui.kit.KeyHint { key: "1", label: "Memory Spine" })
-            hints.push(tui.kit.KeyHint { key: "3", label: "Boundaries" })
+            hints.push(tui.kit.KeyHint { key: "4", label: "SSA Airlock" })
             hints.push(tui.kit.KeyHint { key: "x", label: "Panic Lockdown" })
             hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
-        } else {
+        } else if s.active_tab == 2u64 {
             hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select Zone" })
             hints.push(tui.kit.KeyHint { key: "x", label: "Toggle Panic Lockdown" })
-            hints.push(tui.kit.KeyHint { key: "1", label: "Memory Spine" })
-            hints.push(tui.kit.KeyHint { key: "2", label: "Flight Log & Undo" })
+            hints.push(tui.kit.KeyHint { key: "4", label: "SSA Airlock" })
+            hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
+        } else {
+            hints.push(tui.kit.KeyHint { key: "Up/Down", label: "Select Outbox" })
+            hints.push(tui.kit.KeyHint { key: "a", label: "Approve" })
+            hints.push(tui.kit.KeyHint { key: "d", label: "Reject" })
+            hints.push(tui.kit.KeyHint { key: "o", label: "Renew Oxygen" })
+            hints.push(tui.kit.KeyHint { key: "m", label: "Messenger On/Off" })
             hints.push(tui.kit.KeyHint { key: "q", label: "Quit" })
         }
         tui.kit.key_hints(mut v, "bottom_hints", hints)
@@ -627,6 +745,92 @@ priv fn draw_boundary_tab(
             v.text("1. Zero Internet (.Net absent): The Blood compiler mathematically refuses any dependency or function that opens a network socket.", tui.TextOptions { wrap: true })
             v.text("2. Zero Shell (.Process absent): Nucleus cannot spawn arbitrary shell commands even if an AI is prompt-injected.", tui.TextOptions { wrap: true })
             v.text("3. Plugs Into Everything: Works alongside T3 Code, Claude Desktop, Cursor, OpenCode, and Antigravity via MCP.", tui.TextOptions { wrap: true })
+        }
+    }
+}
+
+priv fn draw_airlock_tui_tab(
+    s: CockpitState,
+    mut v: tui.View<CockpitMsg>,
+    cyan: tui.Color,
+    green: tui.Color,
+    amber: tui.Color,
+    red: tui.Color,
+    muted: tui.Color,
+    row_sel_bg: tui.Color,
+) {
+    v.row(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1u8, 0u8), gap: 1u8 }) { mut v =>
+        tui.kit.panel(
+            mut v,
+            "oxygen_tui_panel",
+            "Oxygen Timer & Blind-Password Messenger",
+            tui.Box { width: .Percent { percent: 45u8 }, height: .Fill, gap: 0u8 },
+        ) { mut v =>
+            if !s.oxygen.enabled {
+                v.text("OXYGEN TIMER: OFF (Uncapped; press 'o' to arm 2h lease)", tui.TextOptions { foreground: muted })
+            } else if s.oxygen.expired {
+                v.text("OXYGEN TIMER: EXPIRED — FROZEN (press 'o' to renew)", tui.TextOptions { foreground: red, bold: true })
+            } else {
+                v.text("OXYGEN TIMER: ${nucleus_core.format_duration_brief(s.oxygen.remaining_secs)} left (${s.oxygen.used_writes}/${s.oxygen.max_writes} writes)", tui.TextOptions { foreground: green, bold: true })
+            }
+            let msg_lbl = if s.oxygen.messenger_enabled {
+                "ONLINE MESSENGER: ON (Approved Sites Only — press 'm' to turn OFF)"
+            } else {
+                "ONLINE MESSENGER: OFF (100% Air-Gapped — press 'm' to turn ON)"
+            }
+            let msg_c = if s.oxygen.messenger_enabled { amber } else { green }
+            v.text(msg_lbl, tui.TextOptions { foreground: msg_c, bold: true })
+            v.divider()
+            v.text("Blind-Password Services (${s.services.len()}):", tui.TextOptions { foreground: cyan, bold: true })
+            for svc in s.services {
+                v.text(
+                    " • ${svc.service_name} -> https://${svc.allowed_host} (${nucleus_core.format_cents(svc.spent_today_cents)}/${nucleus_core.format_cents(svc.daily_budget_cents)})",
+                    tui.TextOptions { wrap: true },
+                )
+            }
+        }
+
+        tui.kit.panel(
+            mut v,
+            "outbox_tui_panel",
+            "Approval Outbox & Blocked SSA Requests (${s.airlock_items.len()})",
+            tui.Box { width: .Fill, height: .Fill, gap: 0u8 },
+        ) { mut v =>
+            if s.airlock_items.is_empty() {
+                v.text("No outbound AI requests staged.", tui.TextOptions { foreground: muted })
+            } else {
+                let cap = std.num.min(s.airlock_items.len(), 10u64)
+                for i in 0u64..cap {
+                    let item = s.airlock_items[i].clone()
+                    let is_sel = i == s.selected_airlock
+                    let bg = if is_sel { row_sel_bg } else { tui.Color.default() }
+                    let c = if item.status == "BLOCKED" || item.status == "REJECTED" {
+                        red
+                    } else if item.status == "PENDING" {
+                        amber
+                    } else {
+                        green
+                    }
+                    v.row_keyed(
+                        "air_tui_${i}",
+                        tui.Box { width: .Fill, background: bg, padding: tui.Insets.x(1u8), gap: 1u8 },
+                    ) { mut v =>
+                        let marker = if is_sel { ">" } else { " " }
+                        v.text(marker, tui.TextOptions { foreground: cyan, bold: true })
+                        v.text("[${item.status}]", tui.TextOptions { foreground: c, bold: true })
+                        v.text("#${item.id} ${item.agent} -> ${item.target_url}", tui.TextOptions { width: .Fill, bold: is_sel })
+                    }
+                    v.on_click(.SelectRow { idx: i })
+                }
+                v.divider()
+                if s.selected_airlock < s.airlock_items.len() {
+                    let sel = s.airlock_items[s.selected_airlock].clone()
+                    v.text("Selected #${sel.id}: ${sel.reason}", tui.TextOptions { foreground: cyan, wrap: true })
+                    if !sel.payload.is_empty() {
+                        v.text("Body: ${sel.payload}", tui.TextOptions { foreground: muted, wrap: true })
+                    }
+                }
+            }
         }
     }
 }

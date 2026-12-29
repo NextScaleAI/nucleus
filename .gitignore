@@ -1,5 +1,6 @@
 .blood/
 /nucleus
+/nucleus-messenger
 /dist/
 *.app/
 *.db
